@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8" standalone="yes"?>
+<TextAnalysisTool.NET version="2006-12-04" showOnlyFilteredLines="True">
+  <filters>
+    <filter enabled="y" excluding="n" groupname="追踪线程" type="matches_text" case_sensitive="y" regex="y" text="START tid=(\d+)" nativeBind="tid" nativeCapture="1" nativeLockFirst="n" nativeBindOnly="y" description="从 START 提取线程号" />
+    <filter enabled="y" excluding="n" groupname="追踪线程" color="ad3426" bgColor="fff2eb" type="matches_text" case_sensitive="y" regex="y" text="\btid=${tid}\b.*ERROR" description="同一线程的错误" />
+    <filter enabled="n" excluding="n" groupname="追踪线程" color="12638b" type="matches_text" case_sensitive="y" regex="y" text="\btid=${tid}\b" description="同一线程的所有记录" />
+    <filter enabled="n" excluding="n" groupname="其它" color="027965" type="matches_text" case_sensitive="n" regex="n" text="DONE" description="结束事件" />
+  </filters>
+</TextAnalysisTool.NET>

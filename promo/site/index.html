@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#f8fbff">
+  <title>TAT Native · 从千万行日志中锁定关键线程</title>
+  <meta name="description" content="TAT Native 是一款跨平台原生日志分析工具。用分组规则过滤日志，捕获并跟踪线程号，在命中行旁查看原文。支持 Windows、macOS 和 Linux。">
+  <meta property="og:title" content="TAT Native · 从千万行日志中锁定关键线程">
+  <meta property="og:description" content="体验从 5 条错误找到 2 条关键记录的过程，观看 40 秒演示，下载三平台桌面版。">
+  <meta property="og:image" content="assets/poster.jpg">
+  <link rel="icon" href="mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <script defer src="app.js"></script>
+</head>
+<body id="top">
+<svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="down" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4q0 1 1 1h14q1 0 1-1v-4"/></symbol>
+  <symbol id="play" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.75"/><path stroke="none" fill="currentColor" d="M10 7.5v9L17 12z"/></symbol>
+  <symbol id="win" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M2 2h9.3v9.3H2zm10.7 0H22v9.3h-9.3zM2 12.7h9.3V22H2zm10.7 0H22V22h-9.3z"/></symbol>
+  <symbol id="mac" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M16.8.9c.1 2.5-1.9 5.1-4.7 5 0-2.5 2.1-4.8 4.7-5ZM20.8 8.3c-4.4 2.9-3.1 8 1 9.4-1 2.4-2.9 5.5-5.1 5.3-1.5 0-2.2-1-4.2-1s-2.7 1-4.1 1C5.6 23 2 16.9 2.4 12c.3-3.8 3.2-6.1 6-6.1 1.6 0 3 1.1 4.1 1.1 2 0 5.1-2.9 8.3 1.3Z"/></symbol>
+  <symbol id="linux" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" fill-rule="evenodd" d="M12 1c-4 0-5.3 3.2-5.2 7.2.1 3.1-3.8 5.1-3.8 9.3L1 20.8 6 23l2.7-1.5c2.2.9 4.4.9 6.6 0L18 23l5-2.2-2-3.3c0-4-3.9-6.3-3.8-9.3C17.3 4.2 16 1 12 1Zm0 6-2.5 1.6 2.5 1.7 2.5-1.7zM9.5 4.3a1 1.6 0 1 1-.01 0zm5 0a1 1.6 0 1 1-.01 0zM9.2 10c.8.9 1.7 1.4 2.8 1.7 1.1-.3 2-.8 2.8-1.7 2.1 3.3 3.9 6.8 1.6 7l-2.2 3a9 9 0 0 1-4.4 0l-2.2-3c-2.3-.2-.5-3.7 1.6-7Z"/></symbol>
+  <symbol id="zoom" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+  <symbol id="menu" viewBox="0 0 24 24"><path d="M3 5h18M3 12h18M3 19h18"/></symbol>
+</svg>
+<header>
+  <div class="wrap navbar">
+    <a class="brand" href="#top"><img src="mark.svg" alt="" width="36" height="36">TAT Native</a>
+    <nav id="links" aria-label="站内导航">
+      <a href="#demo">交互体验</a><a href="#features">功能一览</a><a href="#speed">性能实测</a><a href="#faq">常见问题</a>
+    </nav>
+    <a class="btn dark" href="#download"><svg><use href="#down"/></svg>下载应用</a>
+    <button class="hamburger" aria-expanded="false" aria-label="导航菜单" aria-controls="links"><svg><use href="#menu"/></svg></button>
+  </div>
+</header>
+<main>
+<section class="hero" aria-labelledby="headline">
+  <div class="dots"></div>
+  <svg class="waves" viewBox="0 0 1600 700" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="wave" x1="0" x2="1" y1="0" y2="0">
+        <stop offset="0" stop-color="#a9caff" stop-opacity=".12"/>
+        <stop offset=".27" stop-color="#548eff" stop-opacity=".3"/>
+        <stop offset=".48" stop-color="#175aff" stop-opacity=".78"/>
+        <stop offset=".7" stop-color="#4b8bff" stop-opacity=".5"/>
+        <stop offset="1" stop-color="#0550ff" stop-opacity=".84"/>
+      </linearGradient>
+    </defs>
+    <g id="strands" stroke="url(#wave)" fill="none" stroke-width="1"></g>
+  </svg>
+  <div class="wrap hero-row">
+    <div class="hero-text">
+      <p class="eyebrow">跨平台原生日志分析工具</p>
+      <h1 id="headline">从千万行日志中<br><em>锁定关键线程</em></h1>
+      <p class="intro">用分组规则筛选日志，跨行追踪同一线程的错误。<br class="wide">在命中结果旁查看原文，找回出错前后的每一步。</p>
+      <div class="actions">
+        <a href="#download" class="btn primary"><svg><use href="#down"/></svg>下载 TAT Native</a>
+        <button class="btn outline" id="watch"><svg><use href="#play"/></svg>观看演示<span>00:40</span></button>
+      </div>
+      <div class="systems"><span><svg><use href="#win"/></svg>Windows</span><span><svg><use href="#mac"/></svg>macOS</span><span><svg><use href="#linux"/></svg>Linux</span></div>
+    </div>
+    <div class="art"><img src="assets/stack.webp" alt="" width="1800" height="1600" fetchpriority="high"></div>
+  </div>
+</section>
+<section id="demo" class="wrap section">
+  <div class="center">
+    <p class="eyebrow">交互体验</p>
+    <h2>5 条错误，哪 2 条和这次任务有关？</h2>
+    <p>从启动到重试，线程号变了。切换下面的筛选方式，看看哪些日志会留下。</p>
+  </div>
+  <div class="demo-panel">
+    <div class="console">
+      <div class="filebar"><i></i><i></i><i></i><span>thread.txt</span><small id="count"></small></div>
+      <div id="log" aria-label="示例日志"></div>
+      <div id="insight" aria-live="polite"></div>
+    </div>
+    <div class="steps">
+      <div class="step-group" role="group" aria-label="筛选示例">
+        <button aria-pressed="true" data-step="0"><b>01</b><span>全部日志<small>查看 3 个线程交错的原文</small></span></button>
+        <button aria-pressed="false" data-step="1"><b>02</b><span>搜索 ERROR<small>找出所有报错的行</small></span></button>
+        <button aria-pressed="false" data-step="2"><b>03</b><span>跟踪线程<small>只看 START 指定线程的错误</small></span></button>
+      </div>
+      <label class="lock"><input id="locking" type="checkbox" role="switch"><i></i>锁定首次命中的线程</label>
+      <a href="downloads/thread-example.zip" download class="inline"><svg><use href="#down"/></svg>下载示例日志和两套规则</a>
+    </div>
+  </div>
+  <noscript>请启用 JavaScript 体验交互筛选，或下载示例文件在桌面版中打开。</noscript>
+</section>
+<section id="features" class="wash">
+  <div class="wrap section product">
+    <div>
+      <p class="eyebrow">功能一览</p>
+      <h2>从一条报错，<br>回到完整现场</h2>
+      <div class="tools" role="group" aria-label="软件截图">
+        <button data-view="compare" aria-pressed="true">原文对照<span>按 F6 并排查看命中行与原文。选中一条错误，两侧同步定位。</span></button>
+        <button data-view="all" aria-pressed="false">分组过滤<span>整组开关包含和排除规则。用颜色、字体和字号区分不同事件。</span></button>
+        <button data-view="edit" aria-pressed="false">捕获与引用<span>从 START 捕获线程号，存入 tid。后续规则用 <code>${tid}</code> 引用它。</span></button>
+        <button data-view="filtered" aria-pressed="false">只看命中<span>隐藏无关行，保留原始行号。可以直接复制结果或导出为 UTF-8 文本。</span></button>
+      </div>
+    </div>
+    <button id="enlarge" aria-label="放大查看软件界面">
+      <img id="shot" src="assets/compare.webp" loading="lazy" width="2400" height="1440" alt="TAT Native 原文对照">
+      <span><svg><use href="#zoom"/></svg></span>
+    </button>
+  </div>
+</section>
+<section id="speed" class="section wrap">
+  <div class="speed-title">
+    <div><p class="eyebrow">性能实测</p><h2>大日志里，搜一个关键词要多久？</h2></div>
+    <div class="switch" role="group" aria-label="测试平台">
+      <button data-test="win" aria-pressed="true">Windows</button>
+      <button data-test="mac" aria-pressed="false">Apple M1</button>
+    </div>
+  </div>
+  <div class="speedbox" aria-live="polite">
+    <div class="figure"><strong>201</strong> ms<p>普通文本搜索耗时中位数</p></div>
+    <div class="chart">
+      <p>普通文本<b id="literal">201 ms</b></p>
+      <div class="bar" id="short"></div>
+      <p>PCRE2 正则<b id="regex">245 ms</b></p>
+      <div class="bar pale"></div>
+    </div>
+  </div>
+  <p id="method">Windows 实测 · 4.27 GB 日志，共 45,175,900 行。两种搜索均命中相同的 43,811 行。文件已加载，取 5 次搜索的中位数，另计读取与建索引 4.62 秒。</p>
+</section>
+<section id="faq" class="wrap section faq">
+  <div><p class="eyebrow">使用帮助</p><h2>常见问题</h2></div>
+  <div class="qa">
+    <details><summary>能直接用以前的 .tat 规则吗？</summary><p>可以载入 TextAnalysisTool.NET 的分组规则，保留顺序、组名和配色。旧正则默认用 PCRE2 执行，.NET 特有语法需单独检查。变量和字体等扩展建议按 F12 另存为新文件。旧版 .NET 插件无法直接载入。</p></details>
+    <details><summary>支持哪些搜索方式？</summary><p>可选普通文本、PCRE2、POSIX ERE 和 POSIX BRE，并可切换大小写敏感。需要跨行关联时，用「转规则」打开编辑器，设置捕获组和变量名，再在后面的规则中引用。</p></details>
+    <details><summary>遇到乱码或 ANSI 控制符怎么办？</summary><p>自动识别 UTF-8、带 BOM 的 UTF-16 和 UTF-32，其他内容可尝试 GB18030。也能手选 GBK、Big5、Shift JIS 等编码。默认解析 ANSI SGR 的颜色和字形，在状态栏可关闭，或在「视图」中调整启动偏好。</p></details>
+    <details><summary>怎样调整字体和高亮？</summary><p>在「视图」中设置默认日志字体、字号、粗体和斜体。双击一条规则可独立指定字体、文字颜色和背景色。按住 Ctrl 滚动鼠标滚轮，可临时缩放字号。</p></details>
+    <details><summary>如何在本机复现上面的线程追踪？</summary><p>在「帮助」中打开线程追踪示例，或把示例包里的 thread.txt 和 thread.tat 同时拖进窗口。默认命中第 5、8 行，载入 thread-locked.tat 则命中第 5、7 行。「只看命中」的快捷键是 Ctrl+H，Mac 上是 ⌘⌥F。</p></details>
+    <details><summary>Ubuntu 需要哪些运行库？</summary><p>当前提供 Ubuntu 24.04 x86-64 桌面版。安装下列依赖后，解压并运行 bin/TatNative。</p><code class="command">sudo apt install libqt6widgets6t64 libicu74 libpcre2-8-0 qt6-qpa-plugins</code></details>
+  </div>
+</section>
+<section id="download">
+  <div class="wrap section">
+    <div class="center">
+      <p class="eyebrow">TAT Native · v0.1.0</p>
+      <h2>在你的电脑上打开第一份日志</h2>
+      <p>选择适合你系统的版本，解压后即可在本机分析。</p>
+    </div>
+    <div class="packages">
+      <a href="downloads/TatNative-Windows-x64.zip" download><svg><use href="#win"/></svg><span>Windows<small>x64 · ZIP · 32.5 MB</small></span><svg><use href="#down"/></svg></a>
+      <a href="downloads/TatNative-macOS-arm64.zip" download><svg><use href="#mac"/></svg><span>macOS 26<small>Apple 芯片 · ZIP · 26.2 MB</small></span><svg><use href="#down"/></svg></a>
+      <a href="downloads/TatNative-Ubuntu24.04-x64.tar.gz" download><svg><use href="#linux"/></svg><span>Ubuntu 24.04<small>x64 · TAR.GZ · 566 KB</small></span><svg><use href="#down"/></svg></a>
+    </div>
+    <p class="advice">macOS 版采用本地签名，尚未经过 Apple 公证。Ubuntu 版需提前<a href="#faq" id="deps">安装运行库</a>。</p>
+    <div class="more">
+      <a href="downloads/SHA256SUMS.txt" download>SHA-256 校验值</a>
+      <a href="downloads/thread-example.zip" download>示例日志与规则</a>
+      <a href="assets/tat-native.mp4" download>下载宣传片</a>
+    </div>
+  </div>
+</section>
+</main>
+<footer class="wrap"><a href="#top" class="brand"><img src="mark.svg" width="28" height="28" alt="">TAT Native</a><a href="#top">回到顶部</a></footer>
+<dialog id="movie" aria-label="TAT Native 宣传片">
+  <div class="caption">TAT Native · 40 秒演示<button class="close" aria-label="关闭视频"><svg><use href="#close"/></svg></button></div>
+  <video controls playsinline preload="none" poster="assets/poster.jpg" width="1920" height="1080"><source src="assets/tat-native.mp4" type="video/mp4"></video>
+  <a href="assets/tat-native.mp4" class="inline" download><svg><use href="#down"/></svg>下载 MP4</a>
+</dialog>
+<dialog id="zoomed" aria-label="软件截图">
+  <div class="caption"><span></span><button class="close" aria-label="关闭截图"><svg><use href="#close"/></svg></button></div>
+  <div class="scroll"><img alt="TAT Native 桌面实拍"></div>
+</dialog>
+</body>
+</html>

@@ -1,0 +1,75 @@
+#pragma once
+
+#include "filters.h"
+#include "logdata.h"
+#include "search.h"
+
+#include <QAbstractScrollArea>
+#include <functional>
+
+class QLabel;
+class LogRow;
+class LogView final : public QAbstractScrollArea {
+    Q_OBJECT
+public:
+    explicit LogView(QWidget *parent = nullptr);
+    void setData(std::shared_ptr<const LogData> data, int anchor = 0);
+    void setFilter(std::shared_ptr<const SearchResult> result, const QList<Rule> &rules, bool only);
+    void setFind(std::shared_ptr<const SearchResult> result, const Rule &rule);
+    void setMarks(const QHash<int, quint8> &marks);
+    void setTextFont(const QFont &font);
+    int rowCount() const;
+    int current() const;
+    int source(int index) const;
+    int indexOf(int original) const;
+    int pageSize() const;
+    bool filtered() const { return only_; }
+    void go(int original, bool center = true);
+    void cycle(const std::vector<int> &rows, bool backwards, bool inclusive = false);
+    void selectAll();
+    void copy(bool withNumbers = false) const;
+    void forSelection(const std::function<void(int)> &fn) const;
+    int selectionSize() const;
+    QFont textFont() const { return base_; }
+    QFont fontFor(int row) const;
+
+signals:
+    void cursorMoved(int original);
+    void activated();
+    void toggleMark(int number);
+    void cycleMark(int number, bool backwards);
+    void cycleRule(int index, bool backwards);
+    void toggleRule(int index);
+    void zoom(int delta);
+
+protected:
+    void resizeEvent(QResizeEvent *) override;
+    void scrollContentsBy(int, int) override;
+    void focusInEvent(QFocusEvent *) override;
+    void keyPressEvent(QKeyEvent *) override;
+    void mousePressEvent(QMouseEvent *) override;
+    void mouseMoveEvent(QMouseEvent *) override;
+    void mouseDoubleClickEvent(QMouseEvent *) override;
+    void wheelEvent(QWheelEvent *) override;
+
+private:
+    friend class LogRow;
+    void refresh();
+    void geometryChanged();
+    void select(int index, Qt::KeyboardModifiers mods = {}, bool center = false);
+    const Rule *styleFor(int row) const;
+    bool selected(int index) const;
+    std::shared_ptr<const LogData> data_;
+    std::shared_ptr<const SearchResult> filter_, find_;
+    QList<Rule> rules_;
+    Rule query_;
+    QFont base_;
+    QHash<int, quint8> marks_;
+    QList<LogRow *> pool_;
+    QLabel *empty_;
+    // Disjoint inclusive ranges in visible-index space. Ctrl+A is constant time.
+    QMap<int, int> ranges_;
+    int cursor_ = -1, anchor_ = -1;
+    int lineHeight_ = 24, gutter_ = 82;
+    bool only_ = false;
+};
