@@ -12,6 +12,11 @@
 #include <QStyle>
 #include <QFileOpenEvent>
 #include <QWheelEvent>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QPushButton>
+#include <QListWidget>
+#include <QScopeGuard>
 
 namespace {
 void wheel(LogView *view, int delta) {
@@ -235,6 +240,123 @@ private slots:
         QCOMPARE(panel->filters().rules[1].font.pointSizeF(),17.0);
         for (int i=0; i<8; ++i) wheel(v,-120);
         QCOMPARE(redTextSize(v),before);
+    }
+
+    void ruleFileDialogs() {
+        auto clean = qScopeGuard([] { QSettings().remove("fileRules"); });
+        QVERIFY(readFileRules().isEmpty());
+        const auto a = settings.filePath("one.tat"), b = settings.filePath("two.tat");
+        RuleLoad picked{{a,b}};
+        Window w;
+        w.show();
+        QTimer::singleShot(0, &w, [&] {
+            auto *d = w.findChild<QDialog *>("ruleLoadDialog");
+            QVERIFY(d);
+            QTimer::singleShot(1000,d,&QDialog::reject);
+            auto *mode = d->findChild<QComboBox *>("ruleLoadMode");
+            auto *files = d->findChild<QListWidget *>("ruleFiles");
+            QVERIFY(mode && files);
+            QCOMPARE(mode->currentText(),"替换");
+            mode->setCurrentIndex(1);
+            for (auto *button : d->findChildren<QPushButton *>())
+                if (button->text()=="下移") button->click();
+            d->accept();
+        });
+        QVERIFY(chooseRuleLoad(&w,picked));
+        QVERIFY(picked.merge);
+        QCOMPARE(picked.paths,QStringList({b,a}));
+        FileRule first{"*.log*",{{a}}};
+        FileRule second{R"(^nav.*\.log(?:\.|$))",{{b},true},true,true};
+        FileRule off{"*",{{a}},false};
+        QVERIFY(writeFileRules({first,second,off}));
+        const auto config = readFileRules();
+        QCOMPARE(config.size(),3);
+        const auto match = matchFileRules(config,"dir/Nav.log.pl9");
+        QCOMPARE(match.paths,QStringList({a,b}));
+        QVERIFY(!match.merge);
+        QVERIFY(matchFileRules(config,"NAV.log/data.txt").paths.isEmpty());
+        QVERIFY(matchFileRules({second},"NAV.log").merge);
+        QCOMPARE(matchFileRules({second,first},"NAV.log").paths,QStringList({a}));
+        QTimer::singleShot(0, &w, [&] {
+            auto *d = w.findChild<QDialog *>("fileRulesDialog");
+            QVERIFY(d);
+            QTimer::singleShot(1000,d,&QDialog::reject);
+            auto *name = d->findChild<QLineEdit *>("trialFileName");
+            auto *result = d->findChild<QLabel *>("trialResult");
+            auto *list = d->findChild<QTreeWidget *>("fileRules");
+            QVERIFY(name && result && list);
+            name->setText("Nav.log.pl9");
+            QVERIFY(result->text().contains("one.tat") && result->text().contains("two.tat"));
+            list->topLevelItem(0)->setCheckState(0,Qt::Unchecked);
+            QVERIFY(result->text().contains("合并") && !result->text().contains("one.tat"));
+            d->findChild<QDialogButtonBox*>()->button(QDialogButtonBox::Save)->click();
+        });
+        QVERIFY(configureFileRules(&w,{}));
+        QVERIFY(!readFileRules().at(0).enabled);
+    }
+
+    void loadSeveralRuleFiles() {
+        auto clean = qScopeGuard([] { QSettings().remove("fileRules"); });
+        const auto a = settings.filePath("capture.tat"), b = settings.filePath("use.tat");
+        const auto c = settings.filePath("manual.tat");
+        const auto nav = settings.filePath("NAV_normal.log.pl9");
+        const auto other = settings.filePath("other.txt");
+        for (auto path : {nav,other}) {
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("start 42\nerror 13\nerror 42\nmanual\n");
+        }
+        Rule bind, use, manual;
+        bind.regex = bind.bindOnly = true;
+        bind.bind = "tid";
+        bind.text = "start ([0-9]+)";
+        use.regex = true;
+        use.text = "error $" "{tid}";
+        manual.text = "manual";
+        QString error;
+        FilterSet set;
+        set.only = true;
+        set.rules = {bind};
+        QVERIFY(saveTat(a,set,error));
+        set.rules = {use};
+        QVERIFY(saveTat(b,set,error));
+        set.rules = {manual};
+        QVERIFY(saveTat(c,set,error));
+        Window w;
+        w.show();
+        auto *v = w.findChild<LogView *>("mainLog");
+        auto *panel = w.findChild<FilterPanel *>();
+        QVERIFY(w.loadRules({{c}}));
+        QVERIFY(w.loadRules({{a,b,a},true}));
+        QCOMPARE(panel->filters().rules.size(),3);
+        QVERIFY(w.windowTitle().contains("合并"));
+        QVERIFY(!w.loadRules({{a,settings.filePath("missing.tat")}}));
+        QCOMPARE(panel->filters().rules.size(),3);
+        QVERIFY(w.loadRules({{c}}));
+        QCOMPARE(panel->filters().rules.size(),1);
+        QVERIFY(writeFileRules({{"Nav*.log*",{{a,b}}}}));
+        w.openFile(nav);
+        QTRY_COMPARE(v->current(),2);
+        QCOMPARE(v->rowCount(),1);
+        QCOMPARE(panel->filters().rules.size(),2);
+        w.openFile(other);
+        QTRY_COMPARE(v->current(),3);
+        QCOMPARE(panel->filters().rules.size(),1);
+        QVERIFY(writeFileRules({{"Nav*.log*",{{a,b},true}}}));
+        w.openFile(nav);
+        QTRY_COMPARE(v->rowCount(),2);
+        QCOMPARE(v->source(0),2);
+        QCOMPARE(v->source(1),3);
+        QCOMPARE(panel->filters().rules.size(),3);
+        w.openFile(nav);
+        w.openRules(c); // an explicit selection while reading takes precedence
+        QTRY_COMPARE(v->current(),3);
+        QCOMPARE(panel->filters().rules.size(),1);
+        panel->toggleRule(0);
+        w.openFile(nav);
+        QTRY_COMPARE(v->rowCount(),4);
+        QCOMPARE(panel->filters().rules.size(),1);
+        QVERIFY(!panel->filters().rules.at(0).enabled);
     }
 
     void fontAndRows() {

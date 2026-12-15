@@ -28,7 +28,7 @@ if(BOOST_REGEX_LIBRARY)
     target_link_libraries(tatsearch PRIVATE ${BOOST_REGEX_LIBRARY})
 endif()
 
-add_library(tatui STATIC logview.cpp logview.h window.cpp window.h)
+add_library(tatui STATIC logview.cpp logview.h rulefiles.cpp rulefiles.h window.cpp window.h)
 target_link_libraries(tatui PUBLIC tatsearch Qt6::Concurrent)
 add_executable(TatNative WIN32 MACOSX_BUNDLE main.cpp)
 target_link_libraries(TatNative PRIVATE tatui)

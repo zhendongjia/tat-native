@@ -1,8 +1,10 @@
 #pragma once
 #include "logview.h"
+#include "rulefiles.h"
 #include <QMainWindow>
 #include <QPointer>
 #include <QTimer>
+#include <optional>
 
 class QComboBox;
 class QCheckBox;
@@ -17,8 +19,10 @@ class Window final : public QMainWindow {
 public:
     explicit Window();
     ~Window() override;
-    void openFile(const QString &path);
+    void openFile(const QString &path, bool automatic = true);
     void openRules(const QString &path);
+    bool loadRules(const RuleLoad &load);
+    void openDocuments(const QStringList &paths);
     void openText(const QString &text);
     void setEncoding(const QString &encoding);
     void setAnsi(bool on);
@@ -36,6 +40,10 @@ private:
     void remember(const QString &key, const QString &path);
     void load(QString path, QByteArray buffer, bool preserve);
     void reload();
+    bool promptRules(const QStringList &paths);
+    RuleBundle currentRules() const;
+    void showRules(const RuleBundle &bundle, bool dirty = false);
+    void autoLoadRules();
     void runFilters();
     void displayFiltered();
     void search(bool back, bool automatic = false);
@@ -72,7 +80,10 @@ private:
     std::shared_ptr<LogData> data_;
     std::shared_ptr<SearchResult> filtered_, found_;
     QList<Rule> applied_;
-    QString path_, tatPath_, previousEncoding_;
+    QString path_, previousEncoding_;
+    QStringList tatPaths_;
+    std::optional<RuleBundle> beforeAuto_;
+    bool combined_ = false, autoOnLoad_ = false;
     QString pendingPath_;
     QByteArray pendingText_;
     bool pendingPreserve_ = false;
@@ -90,7 +101,7 @@ public:
 protected:
     bool eventFilter(QObject *target, QEvent *event) override;
 private:
-    void deliver(const QString &path);
+    void deliver(const QStringList &paths);
     QPointer<Window> window_;
     QStringList pending_;
 };

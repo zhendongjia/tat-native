@@ -285,14 +285,15 @@ void Window::buildUi() {
     statusBar()->addPermanentWidget(encoding_);
     connect(choose,&QToolButton::clicked,open,&QToolButton::click);
     connect(open,&QToolButton::clicked,this,[this]{
-        QString p = QFileDialog::getOpenFileName(this,"打开日志",path_,"日志和文本 (*.log *.txt *.out *.csv);;所有文件 (*)");
+        QString p = QFileDialog::getOpenFileName(this,"打开日志",path_,"日志和文本 (*.log *.txt *.out *.csv *.pl* *.rrzipped *.nav);;所有文件 (*)");
         if (!p.isEmpty()) openFile(p);
     });
     open->setObjectName("open");
     connect(refresh,&QToolButton::clicked,this,&Window::reload);
     connect(load,&QToolButton::clicked,this,[this]{
-        QString p = QFileDialog::getOpenFileName(this,"载入规则",tatPath_,"过滤规则 (*.tat);;所有文件 (*)");
-        if (!p.isEmpty()) openRules(p);
+        const auto paths = QFileDialog::getOpenFileNames(this,"载入规则（可多选）",tatPaths_.value(0),
+                                                          "过滤规则 (*.tat);;所有文件 (*)");
+        if (!paths.isEmpty()) promptRules(paths);
     });
     load->setObjectName("load");
     connect(save,&QToolButton::clicked,this,[this]{ saveRules(false); });
@@ -320,6 +321,8 @@ void Window::buildUi() {
     connect(down,&QToolButton::clicked,this,[this]{ search(false); });
     connect(&filterDelay_,&QTimer::timeout,this,&Window::runFilters);
     connect(panel_,&FilterPanel::changed,this,[this]{
+        beforeAuto_.reset();
+        autoOnLoad_ = false;
         dirty_ = true;
         updateTitle();
         cycleJob_.cancel();
@@ -381,7 +384,7 @@ void Window::menus() {
             recent->clear();
             for (auto &path : QSettings().value(key).toStringList())
                 recent->addAction(QDir::toNativeSeparators(path),this,[this,path,key]{
-                    if (key=="logs") openFile(path); else openRules(path);
+                    if (key=="logs") openFile(path); else promptRules({path});
                 });
             if (recent->isEmpty()) recent->addAction("暂无记录")->setEnabled(false);
         });
@@ -413,20 +416,31 @@ void Window::menus() {
     item(view,"默认日志字体…",{},&Window::chooseFont);
     item(view,"放大",QKeySequence::ZoomIn,[this]{zoom(1);});
     item(view,"缩小",QKeySequence::ZoomOut,[this]{zoom(-1);});
+    item(view,"恢复默认字号",QKeySequence("Ctrl+0"),[this]{
+        for (auto *v : {main_,context_}) v->setTextFont(panel_->logFont());
+        updateStatus();
+    });
     toggle("当前窗口按 ANSI 着色",{},ansi_);
     auto *startup = view->addAction("启动时默认启用 ANSI 着色");
     startup->setObjectName("ansiDefault");
     startup->setCheckable(true);
     startup->setChecked(QSettings().value("ansiDefault",true).toBool());
     connect(startup,&QAction::toggled,this,[](bool on){ QSettings().setValue("ansiDefault",on); });
+    item(rules,"按文件名自动载入…",{},[this]{
+        if (configureFileRules(this,path_) && data_ && !path_.isEmpty()) {
+            autoLoadRules();
+            runFilters();
+        }
+    })->setObjectName("fileRulesSettings");
+    item(rules,"载入规则文件…",{},[this]{ findChild<QToolButton*>("load")->click(); });
+    rules->addSeparator();
     item(rules,"新增规则…",QKeySequence("Ctrl+N"),[this]{panel_->addRule(query());});
     item(rules,"全部停用",{},[this]{panel_->disableAll();});
     item(rules,"清空规则…",{},[this]{
-        if (panel_->filters().rules.isEmpty() || !confirmRules()) return;
-        panel_->setFilters({});
-        tatPath_.clear();
-        dirty_=false;
-        updateTitle();
+        if (!confirmRules()) return;
+        beforeAuto_.reset();
+        autoOnLoad_ = false;
+        showRules({});
         runFilters();
     });
     for (int i = 1; i <= 8; ++i)
@@ -450,7 +464,8 @@ void Window::menus() {
     }
     item(help,"快捷键与变量用法",Qt::Key_F1,[this]{
         QMessageBox::information(this,"使用说明",shortcutLabel(
-            "Ctrl+L 载入 .tat，Ctrl+H 在命中和原文之间切换，F6 对照原文。\n"
+            "Ctrl+L 多选 .tat，默认替换，也可合并。可在规则菜单配置按文件名自动载入。\n"
+            "Ctrl+滚轮缩放正文，Ctrl+0 恢复。Ctrl+H 切换命中和原文，F6 对照原文。\n"
             "Space / Shift+Space 跳转命中。A–Z 跳到对应规则，Ctrl+Shift+字母切换规则。\n"
             "Ctrl+1–8 添加或取消标记，数字键前往同类标记。按 Shift 反向。\n\n"
             "跟踪同一线程（PCRE2）\n"
@@ -468,10 +483,13 @@ void Window::menus() {
 
 void Window::updateTitle() {
     QString name = path_.isEmpty() ? (data_ ? "剪贴板" : "未打开日志") : QFileInfo(path_).fileName();
-    QString filters = QFileInfo(tatPath_).fileName();
+    QStringList names;
+    for (const auto &path : tatPaths_) names << QFileInfo(path).fileName();
+    QString filters = names.join(" + ");
+    if (combined_) filters.prepend("合并 · ");
     if (dirty_) filters += " *";
     file_->setText(name + (filters.isEmpty() ? "" : "    /    " + filters));
-    file_->setToolTip(QDir::toNativeSeparators(path_ + "\n" + tatPath_));
+    file_->setToolTip(QDir::toNativeSeparators(path_ + "\n" + tatPaths_.join('\n')));
     setWindowTitle(file_->text() + "  —  TAT Native");
 }
 
@@ -507,8 +525,15 @@ void Window::setEncoding(const QString &name) {
     if (i>=0) encoding_->setCurrentIndex(i);
 }
 void Window::setAnsi(bool enabled) { ansi_->setChecked(enabled); }
-void Window::openFile(const QString &path) { load(path,{},false); }
-void Window::openText(const QString &text) { if (!text.isEmpty()) load({},text.toUtf8(),false); }
+void Window::openFile(const QString &path, bool automatic) {
+    autoOnLoad_ = automatic;
+    load(path,{},false);
+}
+void Window::openText(const QString &text) {
+    if (text.isEmpty()) return;
+    autoOnLoad_ = true;
+    load({},text.toUtf8(),false);
+}
 void Window::reload() {
     if (loadJob_.stop) load(pendingPath_,pendingText_,pendingPreserve_);
     else if (data_) load(path_,clipboard_,true);
@@ -562,6 +587,8 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
             v->setMarks(markers_);
         }
         main_->setFocus();
+        if (!preserve && autoOnLoad_) autoLoadRules();
+        autoOnLoad_ = false;
         updateTitle();
         runFilters();
         invalidateFind();
@@ -570,26 +597,76 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
 }
 
 void Window::openRules(const QString &path) {
-    FilterSet set;
+    loadRules({{path}});
+}
+
+RuleBundle Window::currentRules() const {
+    RuleBundle state{panel_->filters(),tatPaths_,combined_};
+    state.filters.only = only_->isChecked();
+    return state;
+}
+
+void Window::showRules(const RuleBundle &bundle, bool dirty) {
+    cycleJob_.cancel();
+    panel_->setFilters(bundle.filters);
+    tatPaths_ = bundle.paths;
+    combined_ = bundle.combined;
+    dirty_ = dirty;
+    only_->setChecked(bundle.filters.only);
+    updateTitle();
+}
+
+bool Window::promptRules(const QStringList &paths) {
+    RuleLoad load{paths};
+    return chooseRuleLoad(this,load) && loadRules(load);
+}
+
+bool Window::loadRules(const RuleLoad &load) {
+    if (load.paths.isEmpty()) return false;
+    RuleBundle next = load.merge ? currentRules() : RuleBundle{};
     QString error;
-    if (!loadTat(path,set,error)) {
+    if (!next.append(load.paths,error)) {
         notice_->setText("载入失败    " + error);
         notice_->show();
+        return false;
+    }
+    if (!load.merge && !confirmRules()) return false;
+    beforeAuto_.reset();
+    autoOnLoad_ = false;
+    showRules(next,load.merge && dirty_);
+    for (const auto &path : load.paths) remember("rules",QFileInfo(path).absoluteFilePath());
+    runFilters();
+    return true;
+}
+
+void Window::autoLoadRules() {
+    const auto plan = matchFileRules(readFileRules(),path_);
+    if (dirty_) {
+        if (!plan.paths.isEmpty())
+            statusBar()->showMessage("当前规则有未保存的编辑，已跳过自动载入。",7000);
         return;
     }
-    if (!confirmRules()) return;
-    cycleJob_.cancel();
-    panel_->setFilters(set);
-    tatPath_=path;
-    dirty_=false;
-    remember("rules",path);
-    updateTitle();
-    only_->setChecked(set.only);
-    runFilters();
+    // Always start from the manual selection, never the preceding log's automatic files.
+    if (plan.paths.isEmpty()) {
+        if (beforeAuto_) showRules(*beforeAuto_);
+        beforeAuto_.reset();
+        return;
+    }
+    if (!beforeAuto_) beforeAuto_ = currentRules();
+    RuleBundle next = plan.merge ? *beforeAuto_ : RuleBundle{};
+    QString error;
+    if (!next.append(plan.paths,error)) {
+        showRules(*beforeAuto_);
+        beforeAuto_.reset();
+        statusBar()->showMessage("自动载入失败，保留手动规则   " + error.replace('\n',"  "),10000);
+        return;
+    }
+    showRules(next);
+    statusBar()->showMessage(QString("已按文件名载入 %1 份规则文件").arg(plan.paths.size()),3500);
 }
 
 bool Window::saveRules(bool as) {
-    QString path = tatPath_;
+    QString path = combined_ ? QString() : tatPaths_.value(0);
     if (as || path.isEmpty()) {
         path = QFileDialog::getSaveFileName(this,"保存规则",path,"过滤规则 (*.tat)");
         if (path.isEmpty()) return false;
@@ -602,7 +679,9 @@ bool Window::saveRules(bool as) {
         QMessageBox::warning(this,"保存失败",error);
         return false;
     }
-    tatPath_ = path;
+    tatPaths_ = {path};
+    combined_ = false;
+    beforeAuto_.reset();
     dirty_ = false;
     updateTitle();
     remember("rules",path);
@@ -786,7 +865,7 @@ void Window::exportLines() {
     auto path = QFileDialog::getSaveFileName(this,"导出当前视图 (UTF-8)",{},"文本 (*.txt);;日志 (*.log)");
     if (path.isEmpty()) return;
     if ((!path_.isEmpty() && QFileInfo(path) == QFileInfo(path_)) ||
-        (!tatPath_.isEmpty() && QFileInfo(path) == QFileInfo(tatPath_))) {
+        currentRules().contains(path)) {
         QMessageBox::warning(this,"导出","请选择与源文件不同的文件名。");
         return;
     }
@@ -814,14 +893,26 @@ void Window::dragEnterEvent(QDragEnterEvent *e) {
 }
 void Window::dropEvent(QDropEvent *e) {
     if (e->mimeData()->hasUrls()) {
+        QStringList paths;
         for (auto &url : e->mimeData()->urls()) {
-            if (!url.isLocalFile()) continue;
-            auto path = url.toLocalFile();
-            if (path.endsWith(".tat",Qt::CaseInsensitive)) openRules(path);
-            else openFile(path);
+            if (url.isLocalFile()) paths << url.toLocalFile();
         }
+        openDocuments(paths);
     } else openText(e->mimeData()->text());
     e->acceptProposedAction();
+}
+void Window::openDocuments(const QStringList &paths) {
+    QStringList rules;
+    QString log;
+    for (const auto &path : paths) {
+        if (path.endsWith(".tat",Qt::CaseInsensitive)) rules << path;
+        else log = path;
+    }
+    if (!rules.isEmpty()) {
+        const bool first = tatPaths_.isEmpty() && panel_->filters().rules.isEmpty() && !dirty_;
+        if (!(first && rules.size()==1 ? loadRules({rules}) : promptRules(rules))) return;
+    }
+    if (!log.isEmpty()) openFile(log,rules.isEmpty());
 }
 void Window::closeEvent(QCloseEvent *e) {
     if ((exportJob_.stop && QMessageBox::question(this,"正在导出","中止导出并关闭？")!=QMessageBox::Yes)
@@ -838,7 +929,7 @@ DocumentEvents::DocumentEvents() {
 
 void DocumentEvents::attach(Window *window) {
     window_ = window;
-    for (const auto &path : std::as_const(pending_)) deliver(path);
+    if (!pending_.isEmpty()) deliver(pending_);
     pending_.clear();
 }
 
@@ -847,16 +938,15 @@ bool DocumentEvents::eventFilter(QObject *target, QEvent *event) {
     const auto *request = static_cast<QFileOpenEvent *>(event);
     const auto path = request->file();
     if (path.isEmpty() || !request->url().isLocalFile()) return false;
-    if (window_) deliver(path);
+    if (window_) deliver({path});
     else pending_.append(path);
     event->accept();
     return true;
 }
 
-void DocumentEvents::deliver(const QString &path) {
+void DocumentEvents::deliver(const QStringList &paths) {
     if (window_->isMinimized()) window_->showNormal();
-    if (path.endsWith(".tat",Qt::CaseInsensitive)) window_->openRules(path);
-    else window_->openFile(path);
+    window_->openDocuments(paths);
     window_->raise();
     window_->activateWindow();
 }
