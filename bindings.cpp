@@ -154,7 +154,7 @@ SearchResult evaluate(const LogData &data, const QList<Rule> &rules,
                 if (r.excluding) excluded = true;
                 else {
                     keep = true;
-                    if (style < 0 && (r.font.resolveMask() || r.fg.isValid() || r.bg.isValid()))
+                    if (style < 0 && r.hasStyle())
                         style = s.index;
                 }
             }

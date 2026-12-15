@@ -5,6 +5,8 @@
 #include <QInputDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
+#include <QComboBox>
 #include <QFile>
 #include <QLineEdit>
 #include <QPushButton>
@@ -95,6 +97,68 @@ private slots:
         QCOMPARE(set.rules[0].font.resolveMask(), 0U);
         QVERIFY(!set.rules[0].fg.isValid());
         QVERIFY(!set.rules[0].bindOnly && !set.rules[0].lockFirst);
+    }
+
+    void ruleSizeModes()
+    {
+        FilterPanel panel;
+        const QFont base("monospace", 11);
+        panel.setLogFont(base);
+        Rule preset;
+        preset.text = "Error";
+        QTimer::singleShot(0, &panel, [&] {
+            auto *d = panel.findChild<QDialog *>();
+            QVERIFY(d);
+            QTimer::singleShot(1000, d, &QDialog::reject);
+            auto *mode = d->findChild<QComboBox *>("ruleSizeMode");
+            auto *size = d->findChild<QDoubleSpinBox *>("ruleSize");
+            QVERIFY(mode && size);
+            QCOMPARE(mode->currentText(), "相对");
+            QCOMPARE(size->value(), 0.0);
+            size->setValue(2.5);
+            mode->setCurrentIndex(1);
+            QCOMPARE(size->value(), 13.5);
+            mode->setCurrentIndex(0);
+            QCOMPARE(size->value(), 2.5);
+            d->accept();
+        });
+        panel.addRule(preset);
+        auto set = panel.filters();
+        QCOMPARE(set.rules.size(), 1);
+        QVERIFY(!set.rules[0].absoluteSize());
+        QCOMPARE(set.rules[0].fontSizeDelta, 2.5);
+        Rule fixed;
+        fixed.text = "Warning";
+        fixed.font.setPointSizeF(13.5);
+        Rule smaller;
+        smaller.text = "Debug";
+        smaller.font.setItalic(true);
+        smaller.fontSizeDelta = -1.5;
+        set.rules << fixed << smaller << preset;
+        QTemporaryDir dir;
+        const auto path = dir.filePath("sizes.tat");
+        QString error;
+        FilterSet loaded;
+        QVERIFY2(saveTat(path, set, error), qPrintable(error));
+        QVERIFY2(loadTat(path, loaded, error), qPrintable(error));
+        const auto &rules = loaded.rules;
+        QCOMPARE(rules.size(), 4);
+        QVERIFY(!rules[0].attributes.contains("nativeFont"));
+        QVERIFY(rules[1].absoluteSize());
+        QVERIFY(!rules[1].attributes.contains("nativeFontSizeDelta"));
+        QVERIFY(!rules[3].attributes.contains("nativeFontSizeDelta"));
+        QVERIFY(!rules[3].attributes.contains("nativeFont"));
+        QFont larger = base;
+        larger.setPointSize(15);
+        QCOMPARE(rules[0].displayFont(larger).pointSizeF(), 17.5);
+        QCOMPARE(rules[1].displayFont(larger).pointSizeF(), 13.5);
+        QCOMPARE(rules[2].displayFont(larger).pointSizeF(), 13.5);
+        QVERIFY(rules[2].displayFont(larger).italic());
+        QCOMPARE(rules[3].displayFont(larger), larger);
+        loaded.rules[0].fontSizeDelta = 0;
+        QVERIFY2(saveTat(path, loaded, error), qPrintable(error));
+        QVERIFY2(loadTat(path, set, error), qPrintable(error));
+        QVERIFY(!set.rules[0].attributes.contains("nativeFontSizeDelta"));
     }
 
     void malformed()

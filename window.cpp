@@ -119,6 +119,7 @@ Window::Window() {
 #endif
     fixed.setPointSize(11);
     fixed = settings.value("logFont",fixed).value<QFont>();
+    panel_->setLogFont(fixed);
     for (auto *v : {main_,context_}) v->setTextFont(fixed);
     ansi_->setChecked(settings.value("ansiDefault",true).toBool());
     updateTitle();
@@ -756,16 +757,17 @@ void Window::nextMark(int n, bool back) {
 }
 void Window::chooseFont() {
     bool ok = false;
-    auto f = QFontDialog::getFont(&ok,main_->textFont(),this,"默认日志字体");
+    auto f = QFontDialog::getFont(&ok,panel_->logFont(),this,"默认日志字体");
     if (!ok) return;
     QSettings().setValue("logFont",f);
+    panel_->setLogFont(f);
     for(auto *v : {main_,context_}) v->setTextFont(f);
     updateStatus();
 }
 void Window::zoom(int steps) {
-    auto f = main_->textFont();
-    f.setPointSize(std::clamp(f.pointSize()+steps,6,100));
-    for(auto *v : {main_,context_}) v->setTextFont(f);
+    const auto &font = panel_->logFont();
+    const auto size = std::clamp(main_->textFont().pointSizeF()+steps,6.0,100.0);
+    for(auto *v : {main_,context_}) v->setTextFont(font,size-font.pointSizeF());
     updateStatus();
 }
 void Window::jump() {

@@ -145,6 +145,10 @@ void bindingTests()
     CHECK(result.rows == std::vector<int>{3, 6});
     CHECK(result.counts == QList<int>{2, 2});
     CHECK(result.colors == std::vector<int>{1, 1});
+    Rule offset = want;
+    offset.fg = {};
+    offset.fontSizeDelta = 2;
+    CHECK(run({bind, offset}).colors == std::vector<int>{1, 1});
     CHECK(run({bind}).rows.empty());
     CHECK(run({bind, want}, 0).rows == std::vector<int>{1, 4});
     CHECK(run({bind, want}, 1).rows == std::vector<int>{3, 6});

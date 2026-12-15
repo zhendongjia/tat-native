@@ -11,6 +11,30 @@
 #include <QAccessible>
 #include <QStyle>
 #include <QFileOpenEvent>
+#include <QWheelEvent>
+
+namespace {
+void wheel(LogView *view, int delta) {
+    QPoint pos(20,10);
+    QWheelEvent e(pos, view->viewport()->mapToGlobal(pos), {}, {0,delta},
+                  Qt::NoButton, Qt::ControlModifier, Qt::NoScrollPhase, false);
+    QCoreApplication::sendEvent(view->viewport(), &e);
+}
+
+// Measure just the painted rule text. Changes to the gutter or row alone must fail.
+QSize redTextSize(LogView *view) {
+    const auto image = view->viewport()->grab().toImage();
+    QRect ink;
+    for (int y=0; y<image.height(); ++y) {
+        for (int x=0; x<image.width(); ++x) {
+            auto c = image.pixel(x,y);
+            if (qRed(c) > qGreen(c)+90 && qRed(c) > qBlue(c)+90)
+                ink |= QRect(x,y,1,1);
+        }
+    }
+    return ink.size();
+}
+}
 
 class UiTests final : public QObject {
     Q_OBJECT
@@ -140,6 +164,77 @@ private slots:
         QTest::keyClick(search,Qt::Key_Return);
         QCOMPARE(v->current(),3);
         QVERIFY(!only->isChecked());
+    }
+
+    void zoomColorOnlyRule() {
+        Window w;
+        w.show();
+        auto *v = w.findChild<LogView *>("mainLog");
+        FilterSet set;
+        set.only = true;
+        Rule rule;
+        rule.text = "Match";
+        rule.fg = Qt::red;
+        set.rules = {rule};
+        QString error;
+        const auto path = settings.filePath("color.tat");
+        QVERIFY2(saveTat(path,set,error), qPrintable(error));
+        w.openRules(path);
+        w.openText("skip\nMatch February\n");
+        QTRY_COMPARE(v->rowCount(),1);
+        QCOMPARE(v->source(0),1);
+        const auto before = redTextSize(v);
+        QVERIFY(!before.isEmpty());
+        for (int i=0; i<9; ++i) wheel(v,120);
+        const auto after = redTextSize(v);
+        qInfo() << "painted text before / after:" << before << after;
+        QVERIFY(after.width() > before.width()*1.4);
+        QVERIFY(after.height() > before.height()*1.3);
+        for (int i=0; i<9; ++i) wheel(v,-120);
+        QCOMPARE(redTextSize(v),before);
+        QVERIFY(!QSettings().contains("logFont"));
+    }
+
+    void zoomRuleSizeModes() {
+        Window w;
+        w.show();
+        auto *v = w.findChild<LogView *>("mainLog");
+        auto *right = w.findChild<LogView *>("contextLog");
+        auto *panel = w.findChild<FilterPanel *>();
+        FilterSet set;
+        set.only = true;
+        Rule relative, fixed;
+        relative.text = "relative";
+        relative.fontSizeDelta = 2.5;
+        fixed.text = "fixed";
+        fixed.font.setPointSize(17);
+        fixed.font.setBold(true);
+        set.rules = {relative, fixed};
+        QString error;
+        const auto path = settings.filePath("size.tat");
+        QVERIFY2(saveTat(path,set,error), qPrintable(error));
+        w.openRules(path);
+        w.openText("plain\nrelative\n\033[31mfixed\033[0m\n");
+        QTRY_COMPARE(v->rowCount(),2);
+        w.findChild<QToolButton *>("split")->click();
+        const auto before = redTextSize(v);
+        QVERIFY(!before.isEmpty());
+        const auto pt = panel->logFont().pointSizeF();
+        wheel(v,0);
+        QCOMPARE(v->textFont().pointSizeF(),pt);
+        for (int i=0; i<8; ++i) wheel(right,120);
+        for (auto *view : {v,right}) {
+            QCOMPARE(view->fontFor(0).pointSizeF(),pt+8);
+            QCOMPARE(view->fontFor(1).pointSizeF(),pt+10.5);
+            QCOMPARE(view->fontFor(2).pointSizeF(),25.0);
+            QVERIFY(view->fontFor(2).bold());
+        }
+        QVERIFY(redTextSize(v).width() > before.width()*1.2);
+        QCOMPARE(panel->logFont().pointSizeF(),pt);
+        QCOMPARE(panel->filters().rules[0].fontSizeDelta,2.5);
+        QCOMPARE(panel->filters().rules[1].font.pointSizeF(),17.0);
+        for (int i=0; i<8; ++i) wheel(v,-120);
+        QCOMPARE(redTextSize(v),before);
     }
 
     void fontAndRows() {

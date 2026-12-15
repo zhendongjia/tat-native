@@ -185,7 +185,7 @@ struct Pattern {
     QString prepare(int id, const Rule &rule)
     {
         index = id;
-        styled = rule.fg.isValid() || rule.bg.isValid() || rule.font.resolveMask() != 0;
+        styled = rule.hasStyle();
         exclude = rule.excluding;
         if (rule.marker < 0 || rule.marker > 8) return QStringLiteral("无效的标记编号");
         if (rule.marker) {

@@ -45,7 +45,8 @@ protected:
     void paintEvent(QPaintEvent *) override {
         QPainter p(this);
         auto &v = *view_;
-        const Rule *rule = v.styleFor(row_);
+        const int style = v.styleIndex(row_);
+        const Rule *rule = style < 0 ? nullptr : &v.rules_.at(style);
         bool selected = v.selected(index_);
         bool dim = !v.only_ && v.filter_ && !std::binary_search(
             v.filter_->rows.begin(), v.filter_->rows.end(), row_);
@@ -77,7 +78,7 @@ protected:
         }
         p.setClipRect(v.gutter_, 0, width() - v.gutter_, height());
         p.setPen(fg);
-        auto font = v.fontFor(row_);
+        const auto &font = v.styleFont(style);
         int x = v.gutter_ + 10 - v.horizontalScrollBar()->value();
         auto formats = v.data_->formats(row_);
         if (v.find_ && std::binary_search(v.find_->rows.begin(), v.find_->rows.end(), row_)) {
@@ -172,21 +173,22 @@ void LogView::setMarks(const QHash<int, quint8> &marks) {
     marks_ = marks;
     if (change) geometryChanged(); else refresh();
 }
-void LogView::setTextFont(const QFont &font) {
+void LogView::setTextFont(const QFont &font, qreal zoom) {
     base_ = font;
+    zoom_ = zoom;
+    if (zoom_ != 0) base_.setPointSizeF(font.pointSizeF() + zoom_);
     geometryChanged();
 }
-const Rule *LogView::styleFor(int row) const {
-    if (!filter_) return nullptr;
+int LogView::styleIndex(int row) const {
+    if (!filter_) return -1;
     int pos = positionOf(filter_->rows, row);
-    if (pos >= int(filter_->rows.size()) || filter_->rows[pos] != row) return nullptr;
+    if (pos >= int(filter_->rows.size()) || filter_->rows[pos] != row) return -1;
     int id = filter_->colors[pos];
-    return id >= 0 && id < rules_.size() ? &rules_.at(id) : nullptr;
+    return id >= 0 && id < rules_.size() ? id : -1;
 }
 
 QFont LogView::fontFor(int row) const {
-    auto *rule = styleFor(row);
-    return rule ? rule->font.resolve(base_) : base_;
+    return styleFont(styleIndex(row));
 }
 int LogView::pageSize() const { return std::max(1, viewport()->height() / lineHeight_); }
 
@@ -194,9 +196,13 @@ void LogView::geometryChanged() {
     QFontMetrics fm(base_);
     int h = fm.height();
     int w = fm.horizontalAdvance('M');
+    // Measure and paint with the exact same font, resolved once per rule.
+    ruleFonts_.clear();
+    ruleFonts_.reserve(rules_.size());
     for (const auto &r : std::as_const(rules_)) {
-        if (r.enabled && r.font.resolveMask()) {
-            QFontMetrics metric(r.font.resolve(base_));
+        ruleFonts_.append(r.displayFont(base_, zoom_));
+        if (r.enabled && r.hasFont()) {
+            QFontMetrics metric(ruleFonts_.last());
             h = std::max(h,metric.height());
             w = std::max(w,metric.horizontalAdvance('M'));
         }
@@ -346,7 +352,8 @@ void LogView::mouseMoveEvent(QMouseEvent *e) {
 }
 void LogView::wheelEvent(QWheelEvent *e) {
     if (e->modifiers().testFlag(Qt::ControlModifier)) {
-        emit zoom(e->angleDelta().y() > 0 ? 1 : -1);
+        const int dy = e->angleDelta().y();
+        if (dy) emit zoom(dy > 0 ? 1 : -1);
         e->accept();
     } else QAbstractScrollArea::wheelEvent(e);
 }

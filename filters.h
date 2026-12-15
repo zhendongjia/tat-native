@@ -22,6 +22,13 @@ struct Rule {
     QColor fg, bg;
     QString syntax = QStringLiteral("pcre2");
     QFont font;
+    // A size explicitly set on font is absolute (including older nativeFont files).
+    // Otherwise apply this offset in points to the default log font.
+    qreal fontSizeDelta = 0;
+    bool absoluteSize() const { return font.resolveMask() & QFont::SizeResolved; }
+    bool hasFont() const { return font.resolveMask() || fontSizeDelta != 0; }
+    bool hasStyle() const { return fg.isValid() || bg.isValid() || hasFont(); }
+    QFont displayFont(const QFont &base, qreal zoom = 0) const;
     QString bind;
     int capture = 1;
     bool lockFirst = false;
@@ -45,6 +52,8 @@ class FilterPanel final : public QWidget {
     Q_OBJECT
 public:
     explicit FilterPanel(QWidget *parent = nullptr);
+    void setLogFont(const QFont &font) { logFont_ = font; }
+    const QFont &logFont() const { return logFont_; }
     void setFilters(const FilterSet &set);
     FilterSet filters() const { return set_; }
     void setCounts(const QList<int> &counts);
@@ -68,6 +77,7 @@ private:
     int selectedIndex() const;
 
     FilterSet set_;
+    QFont logFont_;
     QTreeWidget *tree_;
     QList<QTreeWidgetItem *> leaves_;
     QLabel *summary_;

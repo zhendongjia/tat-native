@@ -5,6 +5,7 @@
 #include <QColorDialog>
 #include <QComboBox>
 #include <QDialogButtonBox>
+#include <QDoubleSpinBox>
 #include <QFile>
 #include <QFontDialog>
 #include <QFormLayout>
@@ -25,6 +26,23 @@
 #include <QTreeWidget>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
+
+QFont Rule::displayFont(const QFont &base, qreal zoom) const
+{
+    if (!hasFont())
+        return base;
+    QFont result = font.resolve(base);
+    // QPainter resolves the font again against the widget. Keep inherited
+    // properties explicit there, without changing the rule's stored mask.
+    result.setResolveMask(font.resolveMask() | base.resolveMask());
+    if (absoluteSize()) {
+        if (zoom != 0 && font.pointSizeF() > 0)
+            result.setPointSizeF(qMax(1.0, font.pointSizeF() + zoom));
+    } else if (fontSizeDelta != 0) {
+        result.setPointSizeF(qMax(1.0, base.pointSizeF() + fontSizeDelta));
+    }
+    return result;
+}
 
 namespace {
 TatAttributes readAttributes(const QXmlStreamReader &xml)
@@ -84,6 +102,12 @@ Rule readRule(QXmlStreamReader &xml)
         else
             rule.font.setResolveMask(mask);
     }
+    if (a.contains("nativeFontSizeDelta")) {
+        bool ok = false;
+        rule.fontSizeDelta = a.value("nativeFontSizeDelta").toDouble(&ok);
+        if (!ok || !qIsFinite(rule.fontSizeDelta) || qAbs(rule.fontSizeDelta) > 512 || rule.absoluteSize())
+            xml.raiseError("规则相对字号无效或与绝对字号冲突");
+    }
     if (a.value("type") == "marked") {
         rule.marker = a.value("marker").toInt();
         if (rule.marker < 1 || rule.marker > 8)
@@ -140,6 +164,10 @@ TatAttributes ruleAttributes(const Rule &rule)
         a.remove("nativeFont");
         a.remove("nativeFontMask");
     }
+    if (!rule.absoluteSize() && rule.fontSizeDelta != 0)
+        a["nativeFontSizeDelta"] = QString::number(rule.fontSizeDelta, 'g', 15);
+    else
+        a.remove("nativeFontSizeDelta");
     if (rule.regex && !rule.bind.isEmpty() && !rule.marker) {
         a["nativeBind"] = rule.bind;
         a["nativeCapture"] = QString::number(rule.capture);
@@ -262,7 +290,7 @@ QString syntaxLabel(const Rule &rule)
     return "PCRE2";
 }
 
-bool editRule(QWidget *parent, Rule &rule, const QList<Rule> &rules, bool adding)
+bool editRule(FilterPanel *parent, Rule &rule, const QList<Rule> &rules, bool adding)
 {
     QDialog dialog(parent);
     dialog.setWindowTitle(adding ? "新增规则" : "编辑规则");
@@ -368,35 +396,76 @@ bool editRule(QWidget *parent, Rule &rule, const QList<Rule> &rules, bool adding
     auto *reset = new QPushButton("恢复默认");
     fonts->addWidget(choose, 1);
     fonts->addWidget(reset);
-    auto fontLabel = [&] {
-        bool custom = rule.font.resolveMask();
-        reset->setEnabled(custom);
-        choose->setText(custom ? QString("%1   %2 pt%3%4").arg(rule.font.family())
-                                    .arg(rule.font.pointSizeF())
-                                    .arg(rule.font.bold() ? "   粗体" : "")
-                                    .arg(rule.font.italic() ? "   斜体" : "")
-                               : QString("选择字体、字号和字形…"));
+    form->addRow("字体", fonts);
+    const QFont base = parent->logFont(); // exclude temporary view zoom
+    const qreal defaultPt = base.pointSizeF();
+    auto *sizes = new QHBoxLayout;
+    auto *sizeMode = new QComboBox;
+    sizeMode->setObjectName("ruleSizeMode");
+    sizeMode->addItems({"相对", "绝对"});
+    auto *size = new QDoubleSpinBox;
+    size->setObjectName("ruleSize");
+    size->setSuffix(" pt");
+    size->setDecimals(2);
+    size->setSingleStep(1);
+    auto *sizeHint = new QLabel;
+    sizes->addWidget(sizeMode);
+    sizes->addWidget(size);
+    sizes->addWidget(sizeHint,1);
+    form->addRow("字号", sizes);
+    auto refreshFont = [&] {
+        const QSignalBlocker blockMode(sizeMode), blockValue(size);
+        const bool absolute = rule.absoluteSize();
+        const auto applied = rule.displayFont(base);
+        sizeMode->setCurrentIndex(absolute ? 1 : 0);
+        size->setRange(absolute ? 1 : -512, 512);
+        size->setValue(absolute ? applied.pointSizeF() : rule.fontSizeDelta);
+        size->setAccessibleName(absolute ? "绝对字号" : "相对默认字号的增减值");
+        sizeHint->setText(absolute ? QString("固定 %1 pt").arg(applied.pointSizeF())
+                                   : QString("默认 %1 pt → %2 pt").arg(defaultPt).arg(applied.pointSizeF()));
+        reset->setEnabled(rule.hasFont());
+        choose->setText((rule.font.resolveMask() & ~QFont::SizeResolved)
+            ? QString("%1%2%3").arg(applied.family(), applied.bold() ? "   粗体" : "",
+                                    applied.italic() ? "   斜体" : "")
+            : QString("选择字体和字形…"));
     };
-    fontLabel();
+    auto setSize = [&](bool absolute, qreal value) {
+        if (absolute) {
+            rule.font.setPointSizeF(value);
+            rule.fontSizeDelta = 0;
+        } else {
+            rule.font.setResolveMask(rule.font.resolveMask() & ~QFont::SizeResolved);
+            rule.fontSizeDelta = value;
+        }
+        refreshFont();
+    };
+    refreshFont();
+    QObject::connect(sizeMode, &QComboBox::currentIndexChanged, &dialog, [&](int index) {
+        const qreal pt = rule.displayFont(base).pointSizeF();
+        setSize(index == 1, index == 1 ? pt : pt - defaultPt);
+    });
+    QObject::connect(size, &QDoubleSpinBox::valueChanged, &dialog, [&](double value) {
+        setSize(sizeMode->currentIndex() == 1, value);
+    });
     QObject::connect(choose, &QPushButton::clicked, &dialog, [&] {
         bool ok = false;
-        const QFont font = QFontDialog::getFont(&ok, rule.font, &dialog, "规则字体");
+        const bool absolute = rule.absoluteSize();
+        const QFont font = QFontDialog::getFont(&ok, rule.displayFont(base), &dialog, "规则字体");
         if (!ok)
             return;
         // Include normal weight/style too, to override a bold or italic base font.
         rule.font = QFont(font.family());
-        rule.font.setPointSizeF(font.pointSizeF());
         rule.font.setWeight(font.weight());
         rule.font.setStyle(font.style());
         rule.font.setUnderline(font.underline());
         rule.font.setStrikeOut(font.strikeOut());
-        fontLabel();
+        setSize(absolute, absolute ? font.pointSizeF() : font.pointSizeF() - defaultPt);
     });
     QObject::connect(reset, &QPushButton::clicked, &dialog, [&] {
         rule.font = QFont();
-        fontLabel();
+        rule.fontSizeDelta = 0;
+        refreshFont();
     });
-    form->addRow("字体", fonts);
     auto *error = new QLabel;
     error->setTextFormat(Qt::PlainText);
     error->setWordWrap(true);
@@ -733,7 +802,9 @@ void FilterPanel::editSelected()
     const int index = selectedIndex();
     if (index >= 0) {
         Rule candidate = set_.rules.at(index);
-        if (editRule(this, candidate, set_.rules, false) && !(candidate == set_.rules.at(index))) {
+        if (editRule(this, candidate, set_.rules, false) &&
+            (!(candidate == set_.rules.at(index)) ||
+             candidate.font.resolveMask() != set_.rules.at(index).font.resolveMask())) {
             set_.rules[index] = std::move(candidate);
             modified(index);
         }

@@ -17,7 +17,7 @@ public:
     void setFilter(std::shared_ptr<const SearchResult> result, const QList<Rule> &rules, bool only);
     void setFind(std::shared_ptr<const SearchResult> result, const Rule &rule);
     void setMarks(const QHash<int, quint8> &marks);
-    void setTextFont(const QFont &font);
+    void setTextFont(const QFont &font, qreal zoom = 0);
     int rowCount() const;
     int current() const;
     int source(int index) const;
@@ -57,13 +57,16 @@ private:
     void refresh();
     void geometryChanged();
     void select(int index, Qt::KeyboardModifiers mods = {}, bool center = false);
-    const Rule *styleFor(int row) const;
+    int styleIndex(int row) const;
+    const QFont &styleFont(int id) const { return id < 0 ? base_ : ruleFonts_.at(id); }
     bool selected(int index) const;
     std::shared_ptr<const LogData> data_;
     std::shared_ptr<const SearchResult> filter_, find_;
     QList<Rule> rules_;
     Rule query_;
     QFont base_;
+    qreal zoom_ = 0;
+    QList<QFont> ruleFonts_;
     QHash<int, quint8> marks_;
     QList<LogRow *> pool_;
     QLabel *empty_;
