@@ -2,6 +2,7 @@
 
 #include <QAction>
 #include <QCheckBox>
+#include <QColorDialog>
 #include <QInputDialog>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -97,6 +98,78 @@ private slots:
         QCOMPARE(set.rules[0].font.resolveMask(), 0U);
         QVERIFY(!set.rules[0].fg.isValid());
         QVERIFY(!set.rules[0].bindOnly && !set.rules[0].lockFirst);
+    }
+
+    void ruleColorPicker()
+    {
+        FilterPanel panel;
+        Rule preset;
+        preset.text = "Match";
+        preset.bg = Qt::black;
+        QColor fg, bg;
+        QTimer::singleShot(0, &panel, [&] {
+            auto *editor = panel.findChild<QDialog *>();
+            QVERIFY(editor);
+            QTimer::singleShot(5000, editor, &QDialog::reject);
+            QPushButton *text = nullptr, *background = nullptr, *clear = nullptr;
+            for (auto *button : editor->findChildren<QPushButton *>()) {
+                if (button->text() == "文字颜色") text = button;
+                if (button->text().startsWith("背景颜色")) background = button;
+                if (button->accessibleName() == "清除背景颜色") clear = button;
+            }
+            QVERIFY(text && background && clear);
+            auto pick = [&](QPushButton *button, bool cancel = false) {
+                QColor result;
+                QTimer::singleShot(0, editor, [&, cancel] {
+                    auto *picker = editor->findChild<QColorDialog *>();
+                    QVERIFY(picker);
+                    QTimer::singleShot(2000, picker, &QDialog::reject);
+                    if (cancel)
+                        QCOMPARE(picker->currentColor(), QColor(Qt::black));
+                    else
+                        QVERIFY(picker->currentColor().value() > 0);
+                    // Click the hue/saturation plane without touching brightness.
+                    for (auto *part : picker->findChildren<QWidget *>()) {
+                        if (!QByteArray(part->metaObject()->className()).endsWith("QColorPicker"))
+                            continue;
+                        QTest::mouseClick(part, Qt::LeftButton, {}, part->rect().center());
+                        result = picker->currentColor();
+                        break;
+                    }
+                    if (cancel)
+                        picker->reject();
+                    else
+                        picker->accept();
+                });
+                button->click();
+                return result;
+            };
+            fg = pick(text);
+            QVERIFY(fg.isValid() && fg.saturation() > 0);
+            QVERIFY(text->text().endsWith(fg.name()));
+            const auto fromBlack = pick(background, true);
+            QVERIFY(fromBlack.isValid() && fromBlack.saturation() > 0);
+            QVERIFY(background->text().endsWith("#000000"));
+            clear->click();
+            QVERIFY(!clear->isEnabled());
+            bg = pick(background);
+            QVERIFY(bg.isValid() && bg.saturation() > 0);
+            QVERIFY(clear->isEnabled());
+            editor->accept();
+        });
+        panel.addRule(preset);
+        const auto set = panel.filters();
+        QCOMPARE(set.rules.size(), 1);
+        QCOMPARE(set.rules.first().fg, fg);
+        QCOMPARE(set.rules.first().bg, bg);
+        QTemporaryDir dir;
+        const QString path = dir.filePath("colors.tat");
+        QString error;
+        FilterSet loaded;
+        QVERIFY2(saveTat(path, set, error), qPrintable(error));
+        QVERIFY2(loadTat(path, loaded, error), qPrintable(error));
+        QCOMPARE(loaded.rules.first().fg, fg);
+        QCOMPARE(loaded.rules.first().bg, bg);
     }
 
     void ruleSizeModes()

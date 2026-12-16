@@ -15,6 +15,7 @@
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QRegularExpression>
 #include <QSaveFile>
@@ -290,6 +291,40 @@ QString syntaxLabel(const Rule &rule)
     return "PCRE2";
 }
 
+class RuleColorDialog final : public QColorDialog {
+public:
+    RuleColorDialog(QWidget *parent, const QString &title, QColor color, QColor initial)
+        : QColorDialog(color.isValid() ? color : initial, parent), initial_(initial)
+    {
+        setWindowTitle(title);
+        // Qt's HSV plane keeps V unchanged. At V=0 even a drag across the
+        // entire plane stays black and emits no currentColorChanged signal.
+        // Only hook the Qt widget picker; native dialogs manage their own UI.
+        for (auto *part : findChildren<QWidget *>()) {
+            if (!QByteArray(part->metaObject()->className()).endsWith("QColorPicker"))
+                continue;
+            plane_ = part;
+            plane_->installEventFilter(this);
+            break;
+        }
+    }
+
+protected:
+    bool eventFilter(QObject *watched, QEvent *event) override
+    {
+        // Preserve intentional black until the user actually picks a new hue.
+        if (watched == plane_ && event->type() == QEvent::MouseButtonPress
+            && static_cast<QMouseEvent *>(event)->button() == Qt::LeftButton
+            && currentColor().value() == 0)
+            setCurrentColor(initial_);
+        return QColorDialog::eventFilter(watched, event);
+    }
+
+private:
+    const QColor initial_;
+    QWidget *plane_ = nullptr;
+};
+
 bool editRule(FilterPanel *parent, Rule &rule, const QList<Rule> &rules, bool adding)
 {
     QDialog dialog(parent);
@@ -361,7 +396,7 @@ bool editRule(FilterPanel *parent, Rule &rule, const QList<Rule> &rules, bool ad
     auto *sensitive = check("区分大小写", rule.sensitive);
     form->addRow("选项", checks);
     auto *colors = new QHBoxLayout;
-    auto addColor = [&](const QString &title, QColor &color) {
+    auto addColor = [&](const QString &title, QColor &color, QColor initial) {
         auto *button = new QPushButton;
         auto *clear = new QPushButton("清除");
         clear->setFixedWidth(52);
@@ -376,10 +411,10 @@ bool editRule(FilterPanel *parent, Rule &rule, const QList<Rule> &rules, bool ad
             clear->setEnabled(color.isValid());
         };
         refresh();
-        QObject::connect(button, &QPushButton::clicked, &dialog, [&, refresh, title] {
-            QColor picked = QColorDialog::getColor(color, &dialog, title);
-            if (picked.isValid()) {
-                color = picked;
+        QObject::connect(button, &QPushButton::clicked, &dialog, [&, refresh, title, initial] {
+            RuleColorDialog picker(&dialog, title, color, initial);
+            if (picker.exec() == QDialog::Accepted) {
+                color = picker.selectedColor();
                 refresh();
             }
         });
@@ -388,8 +423,8 @@ bool editRule(FilterPanel *parent, Rule &rule, const QList<Rule> &rules, bool ad
             refresh();
         });
     };
-    addColor("文字颜色", rule.fg);
-    addColor("背景颜色", rule.bg);
+    addColor("文字颜色", rule.fg, QColor("#1769bd"));
+    addColor("背景颜色", rule.bg, Qt::white);
     form->addRow("颜色", colors);
     auto *fonts = new QHBoxLayout;
     auto *choose = new QPushButton;
