@@ -1,6 +1,7 @@
 #include "window.h"
 #include "bindings.h"
 #include "archivelogs.h"
+#include "markdownview.h"
 
 #include <QtWidgets>
 #include <QFileOpenEvent>
@@ -122,6 +123,7 @@ Window::Window() {
     fixed = settings.value("logFont",fixed).value<QFont>();
     panel_->setLogFont(fixed);
     for (auto *v : {main_,context_}) v->setTextFont(fixed);
+    wrap_->setChecked(settings.value("wordWrap",false).toBool());
     ansi_->setChecked(settings.value("ansiDefault",true).toBool());
     updateTitle();
     updateStatus();
@@ -226,6 +228,12 @@ void Window::buildUi() {
     only_->setObjectName("only");
     split_ = button("对照","split","右侧显示原文上下文  F6",true);
     split_->setObjectName("split");
+    wrap_ = button("自动换行","","长行按窗口宽度换行  Alt+Z",true);
+    wrap_->setObjectName("wordWrap");
+    markdown_ = button("Markdown","","切换 Markdown 预览  Ctrl+Alt+M",true);
+    markdown_->setObjectName("markdown");
+    doc->addWidget(wrap_);
+    doc->addWidget(markdown_);
     doc->addWidget(only_);
     doc->addWidget(split_);
     notice_ = label("alert");
@@ -252,18 +260,21 @@ void Window::buildUi() {
     for (QWidget *w : QList<QWidget *>{logo,title,hint,choose}) box->addWidget(w,0,Qt::AlignCenter);
     box->addStretch();
     stack_->addWidget(welcome);
-    auto *pair = new QSplitter;
-    pair->setHandleWidth(3);
+    pair_ = new QSplitter;
+    pair_->setHandleWidth(3);
     active_ = main_ = new LogView;
     main_->setObjectName("mainLog");
     context_ = new LogView;
     context_->setObjectName("contextLog");
     context_->setAccessibleName("原文对照");
-    pair->addWidget(main_);
-    pair->addWidget(context_);
-    pair->setChildrenCollapsible(false);
+    preview_ = new MarkdownView;
+    pair_->addWidget(main_);
+    pair_->addWidget(context_);
+    pair_->addWidget(preview_);
+    pair_->setChildrenCollapsible(false);
     context_->hide();
-    stack_->addWidget(pair);
+    preview_->hide();
+    stack_->addWidget(pair_);
     vertical_->addWidget(stack_);
     panel_ = new FilterPanel;
     vertical_->addWidget(panel_);
@@ -287,7 +298,7 @@ void Window::buildUi() {
     connect(choose,&QToolButton::clicked,open,&QToolButton::click);
     connect(open,&QToolButton::clicked,this,[this]{
         QString p = QFileDialog::getOpenFileName(this,"打开日志",archivePath_.isEmpty() ? path_ : archivePath_,
-            QString("日志、文本和压缩包 (*.log *.txt *.out *.csv *.pl* *.rrzipped *.nav %1);;压缩包 (%1);;所有文件 (*)")
+            QString("日志、文本和压缩包 (*.log *.txt *.md *.MD *.markdown *.MARKDOWN *.out *.csv *.pl* *.rrzipped *.nav %1);;Markdown (*.md *.MD *.markdown *.MARKDOWN);;压缩包 (%1);;所有文件 (*)")
                 .arg(archiveFilePatterns()));
         if (!p.isEmpty()) openFile(p);
     });
@@ -303,11 +314,13 @@ void Window::buildUi() {
     connect(add,&QToolButton::clicked,this,[this]{ panel_->addRule(query()); });
     connect(font_,&QToolButton::clicked,this,&Window::chooseFont);
     connect(only_,&QToolButton::toggled,this,&Window::displayFiltered);
-    connect(split_,&QToolButton::toggled,this,[this,pair](bool on){
-        context_->setVisible(on);
-        if (on) { pair->setSizes({1,1}); context_->go(main_->current()); }
-        else { active_=main_; main_->setFocus(); }
-        updateStatus();
+    connect(split_,&QToolButton::toggled,this,&Window::updateViews);
+    connect(markdown_,&QToolButton::toggled,this,&Window::updateViews);
+    connect(preview_,&MarkdownView::zoom,this,&Window::zoom);
+    connect(wrap_,&QToolButton::toggled,this,[this](bool on){
+        QSettings().setValue("wordWrap",on);
+        for (auto *v : {main_,context_}) v->setWrap(on);
+        preview_->setWrap(on);
     });
     connect(ansi_,&QCheckBox::toggled,this,&Window::reload);
     connect(encoding_,&QComboBox::currentIndexChanged,this,&Window::reload);
@@ -335,7 +348,10 @@ void Window::buildUi() {
     for (auto *v : {main_,context_}) {
         connect(v,&LogView::activated,this,[this,v]{ active_ = v; updateStatus(); });
         connect(v,&LogView::cursorMoved,this,[this,v](int row){
-            if (v == main_ && split_->isChecked() && row >= 0) context_->go(row);
+            if (v == main_ && split_->isChecked() && row >= 0) {
+                if (markdown_->isChecked()) preview_->follow(row);
+                else context_->go(row);
+            }
             updateStatus();
         });
         connect(v,&LogView::toggleMark,this,&Window::changeMark);
@@ -344,6 +360,28 @@ void Window::buildUi() {
         connect(v,&LogView::toggleRule,panel_,&FilterPanel::toggleRule);
         connect(v,&LogView::cycleRule,this,&Window::cycleRule);
     }
+}
+
+void Window::updateViews() {
+    const bool md = markdown_->isChecked(), split = split_->isChecked();
+    split_->setToolTip(md ? "并排查看原文与 Markdown 预览  F6" : "右侧显示原文上下文  F6");
+    main_->setVisible(!md || split);
+    context_->setVisible(!md && split);
+    preview_->setVisible(md);
+    if (split) {
+        pair_->setSizes(md ? QList<int>{1,0,1} : QList<int>{1,1,0});
+        if (!md) context_->go(main_->current());
+    }
+    active_ = main_;
+    updatePreview();
+    if (md && !split) preview_->setFocus();
+    else main_->setFocus();
+    updateStatus();
+}
+
+void Window::updatePreview() {
+    const bool md = markdown_->isChecked();
+    preview_->setSource(md ? data_ : nullptr, md && main_->filtered() ? filtered_ : nullptr,main_->current());
 }
 
 void Window::menus() {
@@ -381,12 +419,18 @@ void Window::menus() {
         });
     }
     item(fileMenu,"关闭",QKeySequence::Close,&QWidget::close);
-    auto *copy = item(edit,"复制选中行",QKeySequence::Copy,[this]{ active_->copy(); });
+    auto *copy = item(edit,"复制选中行",QKeySequence::Copy,[this]{
+        if (preview_->isAncestorOf(focusWidget())) preview_->copy();
+        else active_->copy();
+    });
     item(edit,"粘贴为日志",QKeySequence::Paste,[this]{
         if (auto *e = qobject_cast<QLineEdit *>(focusWidget())) e->paste();
         else openMime(QApplication::clipboard()->mimeData());
     });
-    auto *all = item(edit,"全选日志",QKeySequence::SelectAll,[this]{ active_->selectAll(); });
+    auto *all = item(edit,"全选日志",QKeySequence::SelectAll,[this]{
+        if (preview_->isAncestorOf(focusWidget())) preview_->selectAll();
+        else active_->selectAll();
+    });
     auto *find = item(edit,"查找",QKeySequence::Find,[this]{find_->setFocus(); find_->selectAll();});
     item(edit,"查找下一个",Qt::Key_F3,[this]{search(false);});
     item(edit,"查找上一个",QKeySequence("Shift+F3"),[this]{search(true);});
@@ -404,6 +448,13 @@ void Window::menus() {
     auto *hits = toggle("只看命中",QKeySequence("Ctrl+H"),only_);
 #endif
     auto *compare = toggle("原文对照",Qt::Key_F6,split_);
+    auto *wrap = toggle("自动换行",QKeySequence("Alt+Z"),wrap_);
+    auto *markdown = toggle("Markdown 预览",QKeySequence("Ctrl+Alt+M"),markdown_);
+    auto *autoPreview = view->addAction("打开 .md 和 .markdown 时自动预览");
+    autoPreview->setObjectName("markdownAuto");
+    autoPreview->setCheckable(true);
+    autoPreview->setChecked(QSettings().value("markdownAuto",false).toBool());
+    connect(autoPreview,&QAction::toggled,this,[](bool on){ QSettings().setValue("markdownAuto",on); });
     view->addSeparator();
     item(view,"默认日志字体…",{},&Window::chooseFont);
     item(view,"放大",QKeySequence::ZoomIn,[this]{zoom(1);});
@@ -473,7 +524,7 @@ void Window::menus() {
             }
             menu.addAction(go);
             menu.addSeparator();
-            menu.addActions({hits,compare});
+            menu.addActions({hits,compare,wrap,markdown});
             menu.exec(pos);
         });
     }
@@ -498,6 +549,7 @@ void Window::menus() {
         QMessageBox::information(this,"使用说明",shortcutLabel(
             "Ctrl+L 多选 .tat，默认替换，也可合并。可在规则菜单配置按文件名自动载入。\n"
             "Ctrl+滚轮缩放正文，Ctrl+0 恢复。Ctrl+H 切换命中和原文，F6 对照原文。\n"
+            "Alt+Z 自动换行，Ctrl+Alt+M 预览 Markdown，预览时 F6 并排查看原文。\n"
             "Space / Shift+Space 跳转命中。A–Z 跳到对应规则，Ctrl+Shift+字母切换规则。\n"
             "Ctrl+1–8 添加或取消标记，数字键前往同类标记。按 Shift 反向。\n\n"
             "跟踪同一线程（PCRE2）\n"
@@ -528,6 +580,7 @@ void Window::updateTitle() {
 
 void Window::updateStatus() {
     auto font = main_->textFont();
+    preview_->setPointSize(font.pointSizeF());
     font_->setText(QString("%1   %2 pt").arg(font.family()).arg(font.pointSizeF()));
     busy_->setText(loadJob_.stop ? "读取中…" : filterJob_.stop ? "过滤中…" :
                    exportJob_.stop ? "导出中…" : cycleJob_.stop ? "定位中…" : "");
@@ -539,6 +592,7 @@ void Window::updateStatus() {
                               : number(data_->size()) + " 行");
     position_->setText((active_->current() < 0 ? "无可见行" : "行 " + number(active_->current()+1)) +
                        (active_->selectionSize() > 1 ? "    选中 " + number(active_->selectionSize()) : ""));
+    if (markdown_->isChecked() && !split_->isChecked()) position_->setText("Markdown 预览");
     QString timings = QString("打开 %1 ms").arg(openMs_);
     if (filtered_) timings += QString("   过滤 %1 ms").arg(filtered_->elapsedMs);
     info_->setText(QString("%1   %2   %3").arg(QLocale().formattedDataSize(data_->bytes()),data_->encoding(),timings));
@@ -642,11 +696,18 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
             v->setData(data_,std::max(anchor,0));
             v->setMarks(markers_);
         }
-        main_->setFocus();
+        if (!preserve) {
+            const auto suffix = QFileInfo(path).suffix().toLower();
+            markdown_->setChecked((suffix == "md" || suffix == "markdown") &&
+                                  QSettings().value("markdownAuto",false).toBool());
+        }
+        if (main_->isHidden()) preview_->setFocus();
+        else main_->setFocus();
         if (!preserve && autoOnLoad_) autoLoadRules();
         autoOnLoad_ = false;
         updateTitle();
         runFilters();
+        updatePreview();
         invalidateFind();
     });
     updateStatus();
@@ -789,6 +850,7 @@ void Window::displayFiltered() {
         context_->setFilter(filtered_,applied_,false);
         if (main_->current() >= 0) context_->go(main_->current());
     }
+    updatePreview();
     updateStatus();
 }
 
@@ -858,6 +920,10 @@ void Window::navigateFind(bool back, bool automatic) {
         only_->setChecked(false);
     }
     findInfo_->setText(number(rows.size())+" 行");
+    if (main_->isHidden()) {
+        split_->setChecked(true);
+        find_->setFocus();
+    }
     active_->go(*it);
 }
 
@@ -912,6 +978,7 @@ void Window::jump() {
                                   1,data_->size(),1,&ok)-1;
     if (ok) {
         if (active_->indexOf(row)<0) only_->setChecked(false);
+        if (main_->isHidden()) split_->setChecked(true);
         active_->go(row);
         active_->setFocus();
     }

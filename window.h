@@ -14,6 +14,7 @@ class QLineEdit;
 class QMimeData;
 class QToolButton;
 class QStackedWidget;
+class MarkdownView;
 
 class Window final : public QMainWindow {
     Q_OBJECT
@@ -48,6 +49,8 @@ private:
     void autoLoadRules();
     void runFilters();
     void displayFiltered();
+    void updateViews();
+    void updatePreview();
     void search(bool back, bool automatic = false);
     void navigateFind(bool back, bool automatic);
     void invalidateFind();
@@ -72,11 +75,12 @@ private:
     LogView *main_, *context_, *active_;
     FilterPanel *panel_;
     QStackedWidget *stack_;
-    QSplitter *vertical_;
+    QSplitter *vertical_, *pair_;
+    MarkdownView *preview_;
     QComboBox *encoding_, *syntax_;
     QCheckBox *ansi_;
     QLineEdit *find_;
-    QToolButton *case_, *font_, *only_, *split_;
+    QToolButton *case_, *font_, *only_, *split_, *wrap_, *markdown_;
     QLabel *file_, *count_, *position_, *info_, *findInfo_, *notice_, *busy_;
     QTimer debounce_, filterDelay_;
     std::shared_ptr<LogData> data_;

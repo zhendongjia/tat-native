@@ -5,6 +5,7 @@
 #include "search.h"
 
 #include <QAbstractScrollArea>
+#include <QCache>
 #include <functional>
 
 class QLabel;
@@ -18,6 +19,7 @@ public:
     void setFind(std::shared_ptr<const SearchResult> result, const Rule &rule);
     void setMarks(const QHash<int, quint8> &marks);
     void setTextFont(const QFont &font, qreal zoom = 0);
+    void setWrap(bool on);
     int rowCount() const;
     int current() const;
     int source(int index) const;
@@ -44,6 +46,7 @@ signals:
     void zoom(int delta);
 
 protected:
+    void showEvent(QShowEvent *) override;
     void resizeEvent(QResizeEvent *) override;
     void scrollContentsBy(int, int) override;
     void focusInEvent(QFocusEvent *) override;
@@ -58,6 +61,13 @@ private:
     friend class LogRow;
     void refresh();
     void geometryChanged();
+    QString previewText(int index) const;
+    QList<QTextLayout::FormatRange> formats(int row, const QString &text) const;
+    QTextLayout *wrapped(int index);
+    qint64 visualStart(int index) const;
+    int rowAt(qint64 visual) const;
+    int indexAt(int y) const;
+    void scrollToVisual(qint64 visual);
     void select(int index, Qt::KeyboardModifiers mods = {}, bool center = false);
     int styleIndex(int row) const;
     const QFont &styleFont(int id) const { return id < 0 ? base_ : ruleFonts_.at(id); }
@@ -76,5 +86,9 @@ private:
     QMap<int, int> ranges_;
     int cursor_ = -1, anchor_ = -1;
     int lineHeight_ = 24, gutter_ = 82;
+    // Only rows visited at the current width contribute extra visual lines.
+    QHash<int,qint64> extra_;
+    QCache<int,QTextLayout> layouts_{512};
+    bool wrap_ = false, refreshing_ = false;
     bool only_ = false;
 };

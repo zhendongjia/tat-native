@@ -7,8 +7,10 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QScrollBar>
+#include <QScopedValueRollback>
 #include <QStyle>
 #include <algorithm>
+#include <bit>
 #include <climits>
 
 namespace {
@@ -27,14 +29,11 @@ public:
         setObjectName("logRow");
         setTextFormat(Qt::PlainText);
     }
-    void display(int index) {
+    void display(int index, int part = 0) {
         index_ = index;
+        part_ = part;
         int row = view_->source(index);
-        auto bytes = view_->data_->line(row);
-        // Keep pathological binary/no-newline input out of the font shaper.
-        constexpr int preview = 128 * 1024;
-        auto text = QString::fromUtf8(bytes.first(std::min<qsizetype>(bytes.size(), preview)));
-        if (bytes.size() > preview) text += tr("  … [超长行，复制或导出可获取全文]");
+        auto text = view_->wrap_ ? view_->wrapped(index)->text() : view_->previewText(index);
         if (text_ != text || row != row_) {
             text_ = std::move(text);
             row_ = row;
@@ -61,13 +60,13 @@ protected:
         }
         p.setPen(selected ? QColor("#185ba6") : QColor("#6f8195"));
         p.setFont(v.base_);
-        p.drawText(QRect(0,0,v.gutter_-10,height()), Qt::AlignVCenter | Qt::AlignRight,
-                   QString::number(row_ + 1));
+        p.drawText(QRect(0,0,v.gutter_-10,v.lineHeight_), Qt::AlignVCenter | Qt::AlignRight,
+                   part_ ? QString("↳") : QString::number(row_ + 1));
         p.setPen(QColor("#d9e3ed"));
         p.drawLine(v.gutter_-1, 0, v.gutter_-1, height());
 
         auto marks = v.marks_.value(row_);
-        if (marks) {
+        if (marks && !part_) {
             QString flags;
             for (int i = 0; i < 8; ++i) if (marks & (1<<i)) flags += QString::number(i+1);
             p.setPen(QColor("#a45105"));
@@ -81,14 +80,16 @@ protected:
         p.setPen(fg);
         const auto &font = v.styleFont(style);
         int x = v.gutter_ + 10 - v.horizontalScrollBar()->value();
-        auto formats = v.data_->formats(row_);
-        if (v.find_ && std::binary_search(v.find_->rows.begin(), v.find_->rows.end(), row_)) {
-            QTextCharFormat highlight;
-            highlight.setBackground(QColor("#ffe28a"));
-            highlight.setForeground(QColor("#34270a"));
-            for (auto [start, size] : matchRanges(text_, v.query_))
-                formats.append({start, size, highlight});
+        if (v.wrap_) {
+            auto *layout = v.wrapped(index_);
+            const int last = std::min(layout->lineCount(),part_ + (height()+v.lineHeight_-1)/v.lineHeight_);
+            for (int n = part_; n < last; ++n) {
+                auto line = layout->lineAt(n);
+                line.draw(&p,QPointF(x,(n-part_)*v.lineHeight_ + (v.lineHeight_-line.height())/2));
+            }
+            return;
         }
+        auto formats = v.formats(row_,text_);
         if (formats.isEmpty() && !text_.contains('\t')) {
             p.setFont(font);
             QFontMetrics fm(font);
@@ -109,8 +110,29 @@ protected:
 private:
     LogView *view_;
     QString text_;
-    int index_ = -1, row_ = -1;
+    int index_ = -1, row_ = -1, part_ = 0;
 };
+
+QString LogView::previewText(int index) const {
+    auto bytes = data_->line(source(index));
+    // Keep pathological binary/no-newline input out of the font shaper.
+    constexpr int preview = 128 * 1024;
+    auto text = QString::fromUtf8(bytes.first(std::min<qsizetype>(bytes.size(),preview)));
+    if (bytes.size() > preview) text += tr("  … [超长行，复制或导出可获取全文]");
+    return text;
+}
+
+QList<QTextLayout::FormatRange> LogView::formats(int row, const QString &text) const {
+    auto ranges = data_->formats(row);
+    if (find_ && std::binary_search(find_->rows.begin(),find_->rows.end(),row)) {
+        QTextCharFormat highlight;
+        highlight.setBackground(QColor("#ffe28a"));
+        highlight.setForeground(QColor("#34270a"));
+        for (auto [start, size] : matchRanges(text,query_))
+            ranges.append({start,size,highlight});
+    }
+    return ranges;
+}
 
 LogView::LogView(QWidget *parent) : QAbstractScrollArea(parent) {
     setAccessibleName(tr("日志行"));
@@ -167,6 +189,7 @@ void LogView::setFilter(std::shared_ptr<const SearchResult> result, const QList<
 void LogView::setFind(std::shared_ptr<const SearchResult> result, const Rule &rule) {
     find_ = std::move(result);
     query_ = rule;
+    layouts_.clear();
     refresh();
 }
 void LogView::setMarks(const QHash<int, quint8> &marks) {
@@ -193,7 +216,81 @@ QFont LogView::fontFor(int row) const {
 }
 int LogView::pageSize() const { return std::max(1, viewport()->height() / lineHeight_); }
 
+void LogView::setWrap(bool on) {
+    if (wrap_ == on) return;
+    const auto top = rowAt(verticalScrollBar()->value());
+    wrap_ = on;
+    extra_.clear();
+    verticalScrollBar()->setValue(top);
+    geometryChanged();
+}
+
+// A sparse Fenwick tree sums the extra lines in measured rows. Unseen rows
+// count as one line, so resizing or scrolling never lays out the entire log.
+qint64 LogView::visualStart(int index) const {
+    qint64 start = index;
+    if (!extra_.isEmpty())
+        for (int i = index; i > 0; i &= i-1) start += extra_.value(i);
+    return start;
+}
+
+int LogView::rowAt(qint64 visual) const {
+    const unsigned count = rowCount();
+    if (extra_.isEmpty()) return int(std::clamp<qint64>(visual,0,count));
+    unsigned index = 0;
+    for (unsigned step = std::bit_floor(count); step; step >>= 1) {
+        const unsigned next = index + step;
+        if (next > count) continue;
+        const auto lines = step + extra_.value(next);
+        if (lines <= visual) {
+            index = next;
+            visual -= lines;
+        }
+    }
+    return int(index);
+}
+
+QTextLayout *LogView::wrapped(int index) {
+    if (auto *layout = layouts_.object(index)) return layout;
+    const int row = source(index);
+    const auto &font = styleFont(styleIndex(row));
+    const auto text = previewText(index);
+    auto *layout = new QTextLayout(text,font);
+    QTextOption options;
+    options.setTabStopDistance(4 * QFontMetricsF(font).horizontalAdvance(' '));
+    options.setWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+    layout->setTextOption(options);
+    layout->setFormats(formats(row,text));
+    layout->setCacheEnabled(true);
+    layout->beginLayout();
+    const int width = std::max(1,viewport()->width()-gutter_-20);
+    while (true) {
+        auto line = layout->createLine();
+        if (!line.isValid()) break;
+        line.setLineWidth(width);
+    }
+    layout->endLayout();
+    const int lines = std::max(1,layout->lineCount());
+    const auto delta = lines - (visualStart(index+1)-visualStart(index));
+    if (delta) {
+        for (unsigned i = index+1; i <= unsigned(rowCount()); i += i & -i)
+            extra_[i] += delta;
+    }
+    layouts_.insert(index,layout,1 + text.size()/512);
+    return layout;
+}
+
+void LogView::scrollToVisual(qint64 visual) {
+    auto *bar = verticalScrollBar();
+    QScopedValueRollback guard(refreshing_,true);
+    bar->setRange(0,int(std::clamp<qint64>(visualStart(rowCount())-pageSize(),0,INT_MAX)));
+    bar->setValue(int(std::clamp<qint64>(visual,0,bar->maximum())));
+}
+
 void LogView::geometryChanged() {
+    const int top = rowAt(verticalScrollBar()->value());
+    layouts_.clear();
+    extra_.clear();
     QFontMetrics fm(base_);
     int h = fm.height();
     int w = fm.horizontalAdvance('M');
@@ -211,17 +308,19 @@ void LogView::geometryChanged() {
     lineHeight_ = h + 5;
     gutter_ = (marks_.isEmpty() ? 22 : 72) + fm.horizontalAdvance('0') *
         std::max(5, int(QString::number(data_ ? data_->size() : 0).size()));
-    verticalScrollBar()->setRange(0, std::max(0, rowCount()-pageSize()));
+    scrollToVisual(top);
     verticalScrollBar()->setPageStep(pageSize());
     qint64 width = data_ ? qint64(std::min(data_->maxLineBytes(), 131072)) * w : 0;
     int page = std::max(10,viewport()->width()-gutter_-20);
-    horizontalScrollBar()->setRange(0, int(std::clamp<qint64>(width-page,0,INT_MAX)));
+    horizontalScrollBar()->setRange(0, wrap_ ? 0 : int(std::clamp<qint64>(width-page,0,INT_MAX)));
     horizontalScrollBar()->setPageStep(page);
     horizontalScrollBar()->setSingleStep(std::max(1, w * 4));
     refresh();
 }
 
 void LogView::refresh() {
+    if (refreshing_ || (wrap_ && !isVisible())) return;
+    QScopedValueRollback guard(refreshing_,true);
     if (data_ && !rowCount()) {
 #ifdef Q_OS_MACOS
         empty_->setText(data_->size() ? "没有命中的行，按 Cmd+Option+F 查看原文" : "文件为空");
@@ -231,21 +330,40 @@ void LogView::refresh() {
         empty_->setGeometry(viewport()->rect());
         empty_->show();
     } else empty_->hide();
-    int start = verticalScrollBar()->value();
-    int n = std::min((viewport()->height()+lineHeight_-1) / lineHeight_, rowCount()-start);
-    while (pool_.size() < n) pool_.append(new LogRow(this));
-    for (int i = 0; i < pool_.size(); ++i) {
-        auto *label = pool_.at(i);
-        if (i < n) {
-            label->setGeometry(0, i*lineHeight_, viewport()->width(), lineHeight_);
-            label->display(start + i);
-            label->show();
-        } else {
-            label->hide();
-        }
+    auto *bar = verticalScrollBar();
+    const int count = rowCount();
+    // Dragging directly to the end must reveal the very last fragment.
+    if (wrap_ && bar->maximum() && bar->value() == bar->maximum()) {
+        for (int i = count-1; i >= 0 && visualStart(count)-visualStart(i+1) < pageSize(); --i)
+            wrapped(i);
+        scrollToVisual(visualStart(count));
     }
+    const int start = rowAt(bar->value());
+    int part = int(bar->value() - visualStart(start));
+    int y = 0, used = 0;
+    for (int i = start; i < count && y < viewport()->height(); ++i) {
+        int lines = wrap_ ? std::max(1,wrapped(i)->lineCount()) : 1;
+        if (used == pool_.size()) pool_.append(new LogRow(this));
+        auto *label = pool_.at(used++);
+        int height = (lines-part)*lineHeight_;
+        if (wrap_) {
+            // The label only paints visible fragments, even for one huge row.
+            height = std::min(height,viewport()->height()-y);
+        }
+        label->setGeometry(0,y,viewport()->width(),height);
+        label->display(i,part);
+        label->show();
+        y += height;
+        part = 0;
+    }
+    for (int i = used; i < pool_.size(); ++i) pool_.at(i)->hide();
+    if (wrap_) scrollToVisual(bar->value());
 }
 void LogView::scrollContentsBy(int, int) { refresh(); }
+void LogView::showEvent(QShowEvent *event) {
+    QAbstractScrollArea::showEvent(event);
+    if (wrap_) refresh();
+}
 void LogView::resizeEvent(QResizeEvent *event) {
     QAbstractScrollArea::resizeEvent(event);
     geometryChanged();
@@ -294,7 +412,17 @@ void LogView::select(int index, Qt::KeyboardModifiers mods, bool center) {
             ranges_.insert(cursor_, cursor_);
         }
         auto *bar = verticalScrollBar();
-        if (center) bar->setValue(cursor_ - pageSize()/2);
+        if (wrap_ && isVisible()) {
+            if (center || cursor_ < rowAt(bar->value()) || cursor_ > rowAt(bar->value()+pageSize()-1)) {
+                for (int i = cursor_; i >= 0 && visualStart(cursor_)-visualStart(i) < pageSize(); --i)
+                    wrapped(i);
+            }
+            const auto top = visualStart(cursor_);
+            const auto end = visualStart(cursor_+1);
+            if (center) scrollToVisual(top - std::max<qint64>(0,pageSize()-(end-top))/2);
+            else if (end <= bar->value()) scrollToVisual(top);
+            else if (top >= bar->value()+pageSize()) scrollToVisual(std::min(top,end-pageSize()));
+        } else if (center) bar->setValue(cursor_ - pageSize()/2);
         else if (cursor_ < bar->value()) bar->setValue(cursor_);
         else if (cursor_ >= bar->value()+pageSize()) bar->setValue(cursor_-pageSize()+1);
     }
@@ -337,17 +465,21 @@ void LogView::copy(bool numbers) const {
     text.chop(1);
     QApplication::clipboard()->setText(text);
 }
+int LogView::indexAt(int y) const {
+    const int step = y < 0 ? -1 : y/lineHeight_;
+    return rowAt(qint64(verticalScrollBar()->value())+step);
+}
 void LogView::mousePressEvent(QMouseEvent *e) {
     setFocus();
     if (e->button() != Qt::LeftButton) return;
-    int i = verticalScrollBar()->value() + int(e->position().y()) / lineHeight_;
+    int i = indexAt(int(e->position().y()));
     if (i < rowCount()) select(i,e->modifiers());
 }
 void LogView::contextMenuEvent(QContextMenuEvent *e) {
     setFocus();
     const int top = verticalScrollBar()->value();
     const bool keyboard = e->reason() == QContextMenuEvent::Keyboard;
-    const int index = keyboard ? cursor_ : top + e->pos().y()/lineHeight_;
+    const int index = keyboard ? cursor_ : indexAt(e->pos().y());
     const int row = source(index);
     if (row >= 0) {
         if (!selected(index)) {
@@ -360,7 +492,7 @@ void LogView::contextMenuEvent(QContextMenuEvent *e) {
     }
     QPoint pos = e->globalPos();
     if (keyboard) {
-        const int offset = std::clamp(index - top, 0, std::max(0, pageSize()-1));
+        const int offset = int(std::clamp<qint64>(visualStart(index) - top, 0, pageSize()-1));
         pos = viewport()->mapToGlobal(QPoint(gutter_, offset*lineHeight_ + lineHeight_/2));
     }
     emit menuRequested(pos,row);
@@ -372,7 +504,7 @@ void LogView::mouseDoubleClickEvent(QMouseEvent *e) {
 void LogView::mouseMoveEvent(QMouseEvent *e) {
     if (e->buttons().testFlag(Qt::LeftButton) && anchor_ >= 0) {
         int y = int(e->position().y());
-        select(verticalScrollBar()->value() + (y<0 ? -1 : y/lineHeight_), Qt::ShiftModifier);
+        select(indexAt(y),Qt::ShiftModifier);
     }
 }
 void LogView::wheelEvent(QWheelEvent *e) {
@@ -398,6 +530,14 @@ void LogView::keyPressEvent(QKeyEvent *e) {
         return;
     }
     int i = cursor_;
+    if (wrap_ && (key == Qt::Key_PageDown || key == Qt::Key_PageUp)) {
+        auto *bar = verticalScrollBar();
+        const int step = key == Qt::Key_PageDown ? pageSize() : -pageSize();
+        const auto target = std::max<qint64>(0,qint64(bar->value())+step);
+        bar->setValue(int(std::min<qint64>(target,bar->maximum())));
+        select(rowAt(bar->value()),mods & Qt::ShiftModifier);
+        return;
+    }
     switch (key) {
     case Qt::Key_Down: ++i; break;
     case Qt::Key_Up: --i; break;
@@ -408,4 +548,6 @@ void LogView::keyPressEvent(QKeyEvent *e) {
     default: return QAbstractScrollArea::keyPressEvent(e);
     }
     select(i, mods & Qt::ShiftModifier);
+    if (wrap_ && key == Qt::Key_End) verticalScrollBar()->setValue(verticalScrollBar()->maximum());
+    if (wrap_ && key == Qt::Key_Home) verticalScrollBar()->setValue(0);
 }

@@ -32,7 +32,7 @@ if(BOOST_REGEX_LIBRARY)
 endif()
 
 add_library(tatui STATIC logview.cpp logview.h rulefiles.cpp rulefiles.h window.cpp window.h
-    archivelogs.cpp archivelogs.h archivepicker.cpp)
+    archivelogs.cpp archivelogs.h archivepicker.cpp markdownview.cpp markdownview.h)
 target_include_directories(tatui PRIVATE ${LIBZIP_INCLUDE_DIR})
 target_link_libraries(tatui PUBLIC tatsearch Qt6::Concurrent PRIVATE ${LIBZIP_LIBRARY} LibArchive::LibArchive)
 if(WIN32)

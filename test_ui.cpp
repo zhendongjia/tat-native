@@ -24,6 +24,9 @@
 #include <QPushButton>
 #include <QListWidget>
 #include <QScopeGuard>
+#include <QScrollBar>
+#include <QTextEdit>
+#include <QTextTable>
 
 namespace {
 void writeArchive(const QString &path, const QString &member, const QByteArray &content) {
@@ -669,13 +672,160 @@ private slots:
         QCOMPARE(QApplication::clipboard()->text(),QString("red"));
     }
 
+    void wrapRows() {
+        auto clean = qScopeGuard([]{QSettings().remove("wordWrap");});
+        Window w;
+        w.show();
+        auto *view = w.findChild<LogView *>("mainLog");
+        auto *wrap = w.findChild<QToolButton *>("wordWrap");
+        auto *split = w.findChild<QToolButton *>("split");
+        QVERIFY(wrap && !wrap->isChecked());
+        const auto raw = QString("版本升级\t").repeated(12) + QString(260,'A') + " END";
+        w.openText("\033[31m"+raw+"\033[0m\nsecond\nthird\n");
+        QTRY_COMPARE(view->rowCount(),3);
+        QTRY_VERIFY(view->horizontalScrollBar()->maximum()>0);
+        auto *first = view->findChild<QLabel *>("logRow");
+        QVERIFY(first);
+        int line = first->height();
+        wrap->click();
+        QTRY_COMPARE(view->horizontalScrollBar()->maximum(),0);
+        QTRY_VERIFY(first->height()>=line*2);
+        QCOMPARE(view->rowCount(),3);
+        QVERIFY(redTextSize(view).height()>line);
+        QTest::mouseClick(view->viewport(),Qt::LeftButton,{},QPoint(108,line+3));
+        QCOMPARE(view->current(),0);
+        view->copy(true);
+        QCOMPARE(QApplication::clipboard()->text(),"1\t"+raw);
+        QTest::mouseClick(view->viewport(),Qt::LeftButton,{},QPoint(108,first->height()+3));
+        QCOMPARE(view->current(),1);
+        auto height = first->height();
+        split->click();
+        QTRY_VERIFY(first->height()>height);
+        auto *right = w.findChild<LogView *>("contextLog");
+        QCOMPARE(right->horizontalScrollBar()->maximum(),0);
+        Window restored;
+        QVERIFY(restored.findChild<QToolButton *>("wordWrap")->isChecked());
+        split->click();
+        w.openText(QString(16000,'X')+"\nlast");
+        QTRY_COMPARE(view->rowCount(),2);
+        QTRY_VERIFY(view->verticalScrollBar()->maximum() > view->pageSize());
+        QTest::keyClick(view,Qt::Key_PageDown);
+        QVERIFY(view->verticalScrollBar()->value()>0);
+        QCOMPARE(view->current(),0);
+        QTest::keyClick(view,Qt::Key_End);
+        QCOMPARE(view->current(),1);
+        QCOMPARE(view->verticalScrollBar()->value(),view->verticalScrollBar()->maximum());
+        QTest::keyClick(view,Qt::Key_Home);
+        QCOMPARE(view->verticalScrollBar()->value(),0);
+        wrap->click();
+        QTRY_VERIFY(view->horizontalScrollBar()->maximum()>0);
+    }
+
+    void markdownPreview() {
+        auto clean = qScopeGuard([] { QSettings().remove("markdownAuto"); });
+        Window w;
+        w.resize(1120,830);
+        w.show();
+        auto *view = w.findChild<LogView *>("mainLog");
+        auto *preview = w.findChild<QTextEdit *>("markdownPreview");
+        auto *md = w.findChild<QToolButton *>("markdown");
+        auto *split = w.findChild<QToolButton *>("split");
+        auto *automatic = w.findChild<QAction *>("markdownAuto");
+        QVERIFY(preview && md && automatic && split);
+        const QString raw = "# 运行记录\n\n**连接成功**，以下是本次检查结果。\n\n"
+                            "- 已读取配置\n- 已加载日志\n\n"
+                            "| 模块 | 状态 |\n| --- | --- |\n| 网络 | 正常 |\n\n"
+                            "```text\n2026-12-21 10:02:11  READY\n```";
+        w.openText(raw);
+        QTRY_VERIFY(view->isVisible());
+        QVERIFY(!md->isChecked());
+        md->click();
+        QTRY_VERIFY(preview->isVisible() && !view->isVisible());
+        QCOMPARE(preview->document()->firstBlock().blockFormat().headingLevel(),1);
+        QVERIFY(preview->document()->find("连接成功").charFormat().fontWeight()>=QFont::Bold);
+        QVERIFY(preview->document()->find("配置").currentList());
+        QVERIFY(preview->document()->find("网络").currentTable());
+        QVERIFY(preview->toPlainText().contains("READY"));
+        QVERIFY(!preview->toPlainText().contains("**"));
+        QVERIFY(preview->isReadOnly());
+        QCoreApplication::processEvents();
+        const auto shot = qEnvironmentVariable("TAT_MARKDOWN_SCREENSHOT");
+        if (!shot.isEmpty()) QVERIFY(w.grab().save(shot));
+        auto *wrap = w.findChild<QToolButton *>("wordWrap");
+        QVERIFY(preview->document()->find("READY").blockFormat().nonBreakableLines());
+        wrap->click();
+        QVERIFY(!preview->document()->find("READY").blockFormat().nonBreakableLines());
+        wrap->click();
+        split->click();
+        QTRY_VERIFY(preview->isVisible() && view->isVisible());
+        QVERIFY(view->width()>200 && preview->width()>200);
+        view->selectAll();
+        view->copy();
+        QCOMPARE(QApplication::clipboard()->text(),raw);
+        md->click();
+        QTRY_VERIFY(w.findChild<LogView *>("contextLog")->isVisible());
+        split->click();
+        automatic->setChecked(true);
+        QTemporaryDir dir;
+        QString path = dir.filePath("docs.tgz");
+        const QString member = "docs/guide.MD";
+        writeArchive(path,member,raw.toUtf8());
+        w.openFile(path+"/"+member);
+        QTRY_VERIFY(md->isChecked() && preview->isVisible());
+        QVERIFY(preview->toPlainText().contains("运行记录"));
+        writeArchive(path,member,"# Updated\n\nF5");
+        w.activateWindow();
+        QTRY_VERIFY(w.isActiveWindow());
+        QTest::keyClick(preview,Qt::Key_F5);
+        QTRY_VERIFY(preview->toPlainText().contains("Updated"));
+        w.openText("log\n");
+        QTRY_VERIFY(!md->isChecked() && view->isVisible());
+        QVERIFY(preview->toPlainText().isEmpty());
+    }
+
+    void markdownPages() {
+        Window w;
+        w.show();
+        auto *md = w.findChild<QToolButton *>("markdown");
+        auto *preview = w.findChild<QTextEdit *>("markdownPreview");
+        auto *range = w.findChild<QLabel *>("markdownRange");
+        auto *view = w.findChild<LogView *>("mainLog");
+        w.openText("# Start\n"+QString("some content\n").repeated(5000)+"\n# Final");
+        QTRY_COMPARE(view->rowCount(),5003);
+        md->click();
+        QTRY_VERIFY(range->isVisible());
+        QVERIFY(!preview->toPlainText().contains("Final"));
+        auto buttons = range->parentWidget()->findChildren<QToolButton *>();
+        QCOMPARE(buttons.size(),2);
+        buttons[1]->click();
+        QVERIFY(preview->toPlainText().contains("Final"));
+        buttons[0]->click();
+        QVERIFY(preview->toPlainText().contains("Start"));
+        auto *find = w.findChild<QLineEdit *>("find");
+        find->setText("Final");
+        QTest::keyClick(find,Qt::Key_Return);
+        QTRY_COMPARE(view->current(),5002);
+        QVERIFY(preview->isVisible() && view->isVisible());
+        QVERIFY(preview->toPlainText().contains("Final"));
+        view->go(0);
+        QVERIFY(preview->toPlainText().contains("Start"));
+    }
+
+    void largeScrollAndStaleJobs_data() {
+        QTest::addColumn<bool>("wrap");
+        QTest::newRow("single line") << false;
+        QTest::newRow("wrap") << true;
+    }
+
     void largeScrollAndStaleJobs() {
+        QFETCH(bool,wrap);
         Window w;
         w.show();
         auto *view = w.findChild<LogView *>("mainLog");
         w.openText(QString("stale\n").repeated(500000));
         w.openText(QString("1234 entry\n").repeated(1000000) + "end");
         QTRY_COMPARE_WITH_TIMEOUT(view->rowCount(),1000001,10000);
+        view->setWrap(wrap);
         QTest::keyClick(view,Qt::Key_End);
         QCOMPARE(view->current(),1000000);
         auto labels = view->findChildren<QLabel*>("logRow");
