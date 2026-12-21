@@ -1,11 +1,12 @@
 #include "markdownview.h"
 
 #include <QHBoxLayout>
+#include <QAbstractTextDocumentLayout>
 #include <QFontDatabase>
 #include <QLabel>
 #include <QScrollBar>
 #include <QTextBlock>
-#include <QTextEdit>
+#include <QTextBrowser>
 #include <QTextTable>
 #include <QToolButton>
 #include <QWheelEvent>
@@ -15,6 +16,15 @@ namespace {
 // Bound synchronous rich-text layout even when the source has millions of rows.
 constexpr int pageLines = 5000;
 constexpr int pageBytes = 512 * 1024;
+
+QString headingId(const QString &text) {
+    QString id;
+    for (auto c : text.trimmed().toLower()) {
+        if (c.isLetterOrNumber() || c.isMark() || c == '-' || c == '_') id += c;
+        else if (c.isSpace()) id += '-';
+    }
+    return id;
+}
 
 class PreviewDocument final : public QTextDocument {
 public:
@@ -54,13 +64,19 @@ MarkdownView::MarkdownView(QWidget *parent) : QWidget(parent) {
     pager_->hide();
     layout->addWidget(pager_);
 
-    text_ = new QTextEdit;
+    auto *browser = new QTextBrowser;
+    // Keep all navigation in Window, including relative paths inside archives.
+    browser->setOpenLinks(false);
+    browser->setOpenExternalLinks(false);
+    connect(browser,&QTextBrowser::anchorClicked,this,&MarkdownView::linkClicked);
+    connect(browser,&QTextBrowser::highlighted,this,&MarkdownView::linkHovered);
+    text_ = browser;
     text_->setObjectName("markdownPreview");
     text_->setAccessibleName("Markdown 预览");
     text_->setReadOnly(true);
     text_->setCursorWidth(0);
     text_->setAcceptDrops(false);
-    text_->setTextInteractionFlags(Qt::TextSelectableByMouse | Qt::TextSelectableByKeyboard);
+    text_->setTextInteractionFlags(Qt::TextBrowserInteraction | Qt::TextSelectableByKeyboard);
     text_->setFrameShape(QFrame::NoFrame);
     text_->setStyleSheet("QTextEdit {background:white; color:#203246; selection-background-color:#bfddff; selection-color:#102846;}");
     text_->setDocument(new PreviewDocument(text_));
@@ -106,6 +122,32 @@ void MarkdownView::setWrap(bool on) {
 }
 void MarkdownView::copy() { text_->copy(); }
 void MarkdownView::selectAll() { text_->selectAll(); }
+MarkdownView::Position MarkdownView::position() const {
+    return {first_,text_->horizontalScrollBar()->value(),text_->verticalScrollBar()->value()};
+}
+
+void MarkdownView::restore(Position pos) {
+    if (!count()) return;
+    if (first_ != pos.first) showPage(std::clamp(pos.first,0,count()-1));
+    text_->horizontalScrollBar()->setValue(pos.x);
+    text_->verticalScrollBar()->setValue(pos.y);
+}
+
+bool MarkdownView::jumpToHeading(const QString &name) {
+    if (name.isEmpty()) {
+        restore({});
+        return true;
+    }
+    const auto it = headings_.constFind(headingId(name));
+    if (it == headings_.cend()) return false;
+    auto *doc = text_->document();
+    const auto block = doc->findBlock(it.value());
+    text_->setTextCursor(QTextCursor(block));
+    const auto bounds = doc->documentLayout()->blockBoundingRect(block);
+    text_->verticalScrollBar()->setValue(qRound(bounds.top())-10);
+    return true;
+}
+
 int MarkdownView::count() const { return hits_ ? int(hits_->rows.size()) : data_ ? data_->size() : 0; }
 int MarkdownView::source(int i) const { return hits_ ? hits_->rows[i] : i; }
 
@@ -115,6 +157,7 @@ void MarkdownView::setSource(std::shared_ptr<const LogData> data,
     data_ = std::move(data);
     hits_ = std::move(hits);
     first_ = end_ = 0;
+    headings_.clear();
     if (!count()) {
         text_->clear();
         text_->setPlaceholderText(hits_ ? "没有命中的行" : "文件为空");
@@ -173,6 +216,8 @@ void MarkdownView::showPage(int first) {
                      | QTextDocument::MarkdownNoHTML);
     QTextCursor edit(doc);
     edit.beginEditBlock();
+    headings_.clear();
+    QHash<QString,int> duplicates;
     QTextCharFormat code;
 #ifdef Q_OS_WIN
     code.setFontFamilies({"Consolas"});
@@ -196,6 +241,10 @@ void MarkdownView::showPage(int first) {
             edit.setPosition(b.position()+b.length()-1,QTextCursor::KeepAnchor);
             edit.setCharFormat(code);
         } else if (fmt.headingLevel()) {
+            const auto base = headingId(b.text());
+            QString id = base;
+            while (headings_.contains(id)) id = base+"-"+QString::number(++duplicates[base]);
+            headings_.insert(id,b.position());
             fmt.setTopMargin(b.position() ? 16 : 0);
             fmt.setBottomMargin(10);
         } else {

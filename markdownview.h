@@ -7,6 +7,7 @@
 class QTextEdit;
 class QLabel;
 class QToolButton;
+class QUrl;
 
 class MarkdownView final : public QWidget {
     Q_OBJECT
@@ -19,9 +20,17 @@ public:
     void setWrap(bool on);
     void copy();
     void selectAll();
+    struct Position {
+        int first = 0, x = 0, y = 0;
+    };
+    Position position() const;
+    void restore(Position pos);
+    bool jumpToHeading(const QString &name);
 
 signals:
     void zoom(int steps);
+    void linkClicked(const QUrl &url);
+    void linkHovered(const QUrl &url);
 
 protected:
     bool eventFilter(QObject *object, QEvent *event) override;
@@ -38,5 +47,6 @@ private:
     QLabel *range_;
     QToolButton *previous_, *next_;
     int first_ = 0, end_ = 0;
+    QHash<QString,int> headings_;
     bool wrapCode_ = false;
 };

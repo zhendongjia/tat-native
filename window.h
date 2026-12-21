@@ -1,6 +1,7 @@
 #pragma once
 #include "logview.h"
 #include "rulefiles.h"
+#include "markdownview.h"
 #include <QMainWindow>
 #include <QPointer>
 #include <QTimer>
@@ -14,7 +15,7 @@ class QLineEdit;
 class QMimeData;
 class QToolButton;
 class QStackedWidget;
-class MarkdownView;
+class QTemporaryDir;
 
 class Window final : public QMainWindow {
     Q_OBJECT
@@ -40,7 +41,22 @@ private:
     void updateStatus();
     void updateTitle();
     void remember(const QString &key, const QString &path);
-    void load(QString path, QByteArray buffer, bool preserve);
+    struct Link {
+        QString fragment;
+        bool back = false;
+    };
+    struct Location {
+        QString path;
+        MarkdownView::Position position;
+        int row;
+        QHash<int,quint8> markers;
+    };
+    void load(QString path, QByteArray buffer, bool preserve, std::optional<Link> link = {});
+    void followLink(const QUrl &url);
+    void openAttachment(const QString &path, const QString &suffix, const QUrl &link);
+    void saveLocation(MarkdownView::Position position);
+    void goBack();
+    void finishNavigation();
     void openMime(const QMimeData *mime);
     void reload();
     bool promptRules(const QStringList &paths);
@@ -70,13 +86,19 @@ private:
         void cancel() { if (stop) *stop = true; stop.reset(); }
         ~Job() { cancel(); }
         template<class Work, class Done> void run(QObject *owner, Work work, Done done);
-    } loadJob_, filterJob_, findJob_, cycleJob_, exportJob_;
+    } loadJob_, filterJob_, findJob_, cycleJob_, exportJob_, attachmentJob_;
 
     LogView *main_, *context_, *active_;
     FilterPanel *panel_;
     QStackedWidget *stack_;
     QSplitter *vertical_, *pair_;
     MarkdownView *preview_;
+    QToolButton *back_;
+    QList<Location> history_;
+    std::optional<Link> pendingLink_;
+    std::optional<MarkdownView::Position> restorePosition_;
+    QString heading_;
+    std::shared_ptr<QTemporaryDir> attachments_;
     QComboBox *encoding_, *syntax_;
     QCheckBox *ansi_;
     QLineEdit *find_;

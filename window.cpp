@@ -1,7 +1,6 @@
 #include "window.h"
 #include "bindings.h"
 #include "archivelogs.h"
-#include "markdownview.h"
 
 #include <QtWidgets>
 #include <QFileOpenEvent>
@@ -236,6 +235,11 @@ void Window::buildUi() {
     doc->addWidget(markdown_);
     doc->addWidget(only_);
     doc->addWidget(split_);
+    back_ = button("返回","","返回上一个 Markdown 位置  Alt+←");
+    back_->setObjectName("markdownBack");
+    back_->hide();
+    doc->insertWidget(0,back_);
+    connect(back_,&QToolButton::clicked,this,&Window::goBack);
     notice_ = label("alert");
     notice_->setWordWrap(true);
     notice_->hide();
@@ -317,6 +321,11 @@ void Window::buildUi() {
     connect(split_,&QToolButton::toggled,this,&Window::updateViews);
     connect(markdown_,&QToolButton::toggled,this,&Window::updateViews);
     connect(preview_,&MarkdownView::zoom,this,&Window::zoom);
+    connect(preview_,&MarkdownView::linkClicked,this,&Window::followLink);
+    connect(preview_,&MarkdownView::linkHovered,this,[this](const QUrl &url){
+        if (!url.isEmpty()) statusBar()->showMessage(url.toDisplayString());
+        else statusBar()->clearMessage();
+    });
     connect(wrap_,&QToolButton::toggled,this,[this](bool on){
         QSettings().setValue("wordWrap",on);
         for (auto *v : {main_,context_}) v->setWrap(on);
@@ -450,6 +459,7 @@ void Window::menus() {
     auto *compare = toggle("原文对照",Qt::Key_F6,split_);
     auto *wrap = toggle("自动换行",QKeySequence("Alt+Z"),wrap_);
     auto *markdown = toggle("Markdown 预览",QKeySequence("Ctrl+Alt+M"),markdown_);
+    item(view,"返回上一个 Markdown 位置",QKeySequence("Alt+Left"),&Window::goBack);
     auto *autoPreview = view->addAction("打开 .md 和 .markdown 时自动预览");
     autoPreview->setObjectName("markdownAuto");
     autoPreview->setCheckable(true);
@@ -622,11 +632,11 @@ void Window::openText(const QString &text) {
     load({},text.toUtf8(),false);
 }
 void Window::reload() {
-    if (loadJob_.stop) load(pendingPath_,pendingText_,pendingPreserve_);
+    if (loadJob_.stop) load(pendingPath_,pendingText_,pendingPreserve_,pendingLink_);
     else if (data_) load(path_,clipboard_,true);
 }
 
-void Window::load(QString path, QByteArray buffer, bool preserve) {
+void Window::load(QString path, QByteArray buffer, bool preserve, std::optional<Link> link) {
     struct Loaded {
         std::shared_ptr<LogData> data;
         QString error, archive;
@@ -638,6 +648,8 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
     pendingPath_ = path;
     pendingText_ = buffer;
     pendingPreserve_ = preserve;
+    pendingLink_ = link;
+    attachmentJob_.cancel();
     notice_->hide();
     loadJob_.run(this,[=](const auto &stop) {
         QElapsedTimer timer;
@@ -663,7 +675,7 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
         if (!result.entries.isEmpty()) {
             updateStatus();
             const auto entry = chooseArchiveLog(this,path,result.entries);
-            if (!entry.isEmpty()) load(path + "/" + entry,{},false);
+            if (!entry.isEmpty()) load(path + "/" + entry,{},false,link);
             return;
         }
         if (!result.data) {
@@ -678,6 +690,21 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
             return;
         }
         int anchor = preserve ? active_->current() : 0;
+        // Only commit navigation once the destination was successfully read.
+        restorePosition_.reset();
+        heading_.clear();
+        if (link && link->back) {
+            const auto previous = history_.takeLast();
+            restorePosition_ = previous.position;
+            anchor = previous.row;
+            markers_ = previous.markers;
+        } else if (link) {
+            saveLocation(preview_->position());
+            heading_ = link->fragment;
+        } else if (!preserve) {
+            history_.clear();
+        }
+        back_->setVisible(!history_.isEmpty());
         previousEncoding_ = encoding_->currentData().toString();
         previousAnsi_ = ansi;
         clipboard_ = buffer;
@@ -685,7 +712,7 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
         archivePath_ = result.archive;
         if (!path.isEmpty()) remember("logs",path);
         encoding_->setEnabled(!path.isEmpty());
-        if (!preserve) markers_.clear();
+        if (!preserve && !(link && link->back)) markers_.clear();
         else markers_.removeIf([&](auto it){return it.key() >= result.data->size();});
         cycleJob_.cancel();
         data_ = std::move(result.data);
@@ -698,8 +725,9 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
         }
         if (!preserve) {
             const auto suffix = QFileInfo(path).suffix().toLower();
-            markdown_->setChecked((suffix == "md" || suffix == "markdown") &&
-                                  QSettings().value("markdownAuto",false).toBool());
+            const bool asMarkdown = suffix == "md" || suffix == "markdown";
+            markdown_->setChecked((link && link->back) || (asMarkdown &&
+                                  (link || QSettings().value("markdownAuto",false).toBool())));
         }
         if (main_->isHidden()) preview_->setFocus();
         else main_->setFocus();
@@ -711,6 +739,131 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
         invalidateFind();
     });
     updateStatus();
+}
+
+void Window::saveLocation(MarkdownView::Position position) {
+    if (history_.size() >= 64) history_.removeFirst();
+    history_.append({path_,position,main_->current(),markers_});
+    back_->show();
+}
+
+void Window::goBack() {
+    if (history_.isEmpty() || loadJob_.stop) return;
+    const auto previous = history_.last();
+    if (previous.path == path_) {
+        history_.removeLast();
+        back_->setVisible(!history_.isEmpty());
+        markdown_->setChecked(true);
+        preview_->restore(previous.position);
+        return;
+    }
+    autoOnLoad_ = true;
+    load(previous.path,{},false,Link{{},true});
+}
+
+void Window::finishNavigation() {
+    if (restorePosition_) {
+        preview_->restore(*restorePosition_);
+        restorePosition_.reset();
+    } else if (!heading_.isEmpty()) {
+        if (markdown_->isChecked()) {
+            if (!preview_->jumpToHeading(heading_))
+                statusBar()->showMessage("当前预览中找不到标题    "+heading_,5000);
+        } else if (heading_.startsWith('L',Qt::CaseInsensitive)) {
+            const auto line = heading_.mid(1).toInt();
+            if (line > 0 && line <= data_->size()) main_->go(line-1);
+        }
+        heading_.clear();
+    }
+}
+
+void Window::followLink(const QUrl &url) {
+    if (!data_ || loadJob_.stop) return;
+    const auto reject = [this] {
+        statusBar()->showMessage("无法打开此链接，请检查地址或文件路径。",5000);
+    };
+    if (!url.isValid()) return reject();
+    if (url.scheme() == "https" || url.scheme() == "http") {
+        if (url.host().isEmpty() || !url.userInfo().isEmpty() || !QDesktopServices::openUrl(url))
+            reject();
+        return;
+    }
+    if (!url.authority().isEmpty() || (!url.isRelative() && !url.isLocalFile())) return reject();
+    QString name = url.isLocalFile() ? url.toLocalFile() : url.path(QUrl::FullyDecoded);
+    name.replace('\\','/');
+    const auto fragment = url.fragment(QUrl::FullyDecoded);
+    if (name.isEmpty() && url.hasFragment()) {
+        const auto before = preview_->position();
+        if (preview_->jumpToHeading(fragment)) saveLocation(before);
+        else statusBar()->showMessage("当前预览中找不到标题    "+fragment,5000);
+        return;
+    }
+    if (name.isEmpty() || name.contains(QChar::Null) || name.startsWith("//")) return reject();
+    QString target;
+    if (!archivePath_.isEmpty()) {
+        // Resolve the member independently of the container. Never let a link
+        // supplied by an archive fall through to the host filesystem.
+        if (url.isLocalFile() || name.contains(':')) return reject();
+        const auto member = path_.mid(archivePath_.size()+1);
+        const auto relative = name.startsWith('/') ? name.mid(1) :
+                              member.left(member.lastIndexOf('/')+1)+name;
+        const auto clean = QDir::cleanPath(relative);
+        if (clean == ".." || clean.startsWith("../") || clean == "." || clean.startsWith('/'))
+            return reject();
+        target = archivePath_+"/"+clean;
+    } else {
+        if (path_.isEmpty()) {
+            statusBar()->showMessage("剪贴板文本没有文件目录，无法定位本地文件。",5000);
+            return;
+        }
+        if (!url.isLocalFile() && name.contains(':')) return reject();
+        target = QDir::cleanPath(QFileInfo(path_).absoluteDir().absoluteFilePath(name));
+    }
+    const auto suffix = QFileInfo(target).suffix().toLower();
+    if (suffix == "html" || suffix == "htm" || suffix == "png" || suffix == "jpg" ||
+        suffix == "jpeg" || suffix == "gif" || suffix == "webp" || suffix == "bmp") {
+        openAttachment(target,suffix,url);
+        return;
+    }
+    // Other files, including scripts, are read as text and never executed.
+    autoOnLoad_ = true;
+    load(target,{},false,Link{fragment});
+}
+
+void Window::openAttachment(const QString &path, const QString &suffix, const QUrl &link) {
+    if (suffix == "html" || suffix == "htm") {
+        QMessageBox box(QMessageBox::Question,"打开 HTML 页面",
+            "此页面可能包含脚本。确认信任来源并在浏览器中打开？\n\n"+QDir::toNativeSeparators(path),
+            QMessageBox::Open | QMessageBox::Cancel,this);
+        box.setTextFormat(Qt::PlainText);
+        box.setDefaultButton(QMessageBox::Cancel);
+        if (box.exec() != QMessageBox::Open) return;
+    }
+    const auto archive = archivePath_;
+    if (!archive.isEmpty() && !attachments_) attachments_ = std::make_shared<QTemporaryDir>();
+    statusBar()->showMessage("正在打开附件…");
+    attachmentJob_.run(this,[archive,path,suffix,dir=attachments_](const auto &stop) -> QString {
+        if (archive.isEmpty()) {
+            const QFileInfo file(path);
+            return file.isFile() && !file.isSymLink() ? file.absoluteFilePath() : QString{};
+        }
+        if (!dir->isValid()) return {};
+        auto file = readArchiveLog(archive,path.mid(archive.size()+1),stop);
+        if (!file.error.isEmpty() || stop) return {};
+        // Never use an archive-controlled filename on disk.
+        QTemporaryFile temp(dir->filePath("preview-XXXXXX."+suffix));
+        if (!temp.open() || temp.write(file.bytes) != file.bytes.size() || !temp.flush() || stop)
+            return {};
+        temp.setAutoRemove(false);
+        return temp.fileName();
+    },[this,link](const QString &file){
+        statusBar()->clearMessage();
+        auto url = QUrl::fromLocalFile(file);
+        if (link.hasFragment()) url.setFragment(link.fragment(QUrl::FullyEncoded));
+        if (link.hasQuery()) url.setQuery(link.query(QUrl::FullyEncoded));
+        if (file.isEmpty() || !QDesktopServices::openUrl(url))
+            statusBar()->showMessage("附件不存在或系统无法打开此文件。",5000);
+    });
 }
 
 void Window::openRules(const QString &path) {
@@ -851,6 +1004,7 @@ void Window::displayFiltered() {
         if (main_->current() >= 0) context_->go(main_->current());
     }
     updatePreview();
+    if (!filterJob_.stop) finishNavigation();
     updateStatus();
 }
 

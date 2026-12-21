@@ -27,9 +27,12 @@
 #include <QScrollBar>
 #include <QTextEdit>
 #include <QTextTable>
+#include <QDesktopServices>
+#include <QMessageBox>
 
 namespace {
-void writeArchive(const QString &path, const QString &member, const QByteArray &content) {
+void writeArchive(const QString &path, const QString &member, const QByteArray &content,
+                  const QMap<QString,QByteArray> &additional = {}) {
     std::unique_ptr<archive,decltype(&archive_write_free)> out(archive_write_new(),archive_write_free);
     auto *a = out.get();
     const auto ext = QFileInfo(path).suffix().toLower();
@@ -56,6 +59,7 @@ void writeArchive(const QString &path, const QString &member, const QByteArray &
     };
     add(member.isEmpty() ? "app.log" : member,content);
     if (!member.isEmpty()) {
+        for (auto it = additional.cbegin(); it != additional.cend(); ++it) add(it.key(),it.value());
         add("empty.log",{});
         add("../bad.log","skip");
     }
@@ -90,6 +94,20 @@ QSize redTextSize(LogView *view) {
 class UiTests final : public QObject {
     Q_OBJECT
     QTemporaryDir settings;
+    QList<QUrl> opened;
+    int clickTop = 0;
+    Q_INVOKABLE void recordUrl(QUrl url) { opened.append(url); }
+    void clickLink(QTextEdit *preview, const QString &text) {
+        auto cursor = preview->document()->find(text);
+        QVERIFY2(!cursor.isNull(),qPrintable(text));
+        cursor.setPosition(cursor.selectionStart()+1);
+        preview->setTextCursor(cursor);
+        preview->ensureCursorVisible();
+        const auto pt = preview->cursorRect(cursor).center()+QPoint(1,0);
+        QVERIFY2(!preview->anchorAt(pt).isEmpty(),qPrintable(text));
+        clickTop = preview->verticalScrollBar()->value();
+        QTest::mouseClick(preview->viewport(),Qt::LeftButton,{},pt);
+    }
 private slots:
     void initTestCase() {
         QVERIFY(settings.isValid());
@@ -781,6 +799,106 @@ private slots:
         w.openText("log\n");
         QTRY_VERIFY(!md->isChecked() && view->isVisible());
         QVERIFY(preview->toPlainText().isEmpty());
+    }
+
+    void markdownLinks() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        Window w;
+        w.show();
+        w.activateWindow();
+        const auto home = dir.filePath("start.md");
+        const auto chapter = dir.filePath("中文 1.md");
+        QFile file(home);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write("[打开章节](中文%201.md#检查-结果)\n\n[找不到](missing.md)\n\n"
+                   "[外部页面](https://example.org/docs?q=1#section)\n\n"
+                   "[不应打开](custom:foo)\n\n[本页跳转](#末尾)\n\n");
+        file.write(QByteArray("paragraph\n\n").repeated(60)+"## 末尾\n");
+        file.close();
+        file.setFileName(chapter);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QByteArray("# Chapter\n\n")+QByteArray("line\n\n").repeated(60)+"## 检查 结果\n");
+        file.close();
+        QDesktopServices::setUrlHandler("https",this,"recordUrl");
+        QDesktopServices::setUrlHandler("custom",this,"recordUrl");
+        auto clean = qScopeGuard([]{
+            QDesktopServices::unsetUrlHandler("https");
+            QDesktopServices::unsetUrlHandler("custom");
+        });
+        opened.clear();
+        auto *preview = w.findChild<QTextEdit *>("markdownPreview");
+        auto *back = w.findChild<QToolButton *>("markdownBack");
+        w.openFile(home);
+        QTRY_VERIFY(w.windowTitle().contains("start.md"));
+        w.findChild<QToolButton *>("markdown")->setChecked(true);
+        QTRY_VERIFY(preview->isVisible());
+        clickLink(preview,"外部页面");
+        QTRY_COMPARE(opened,QList<QUrl>{QUrl("https://example.org/docs?q=1#section")});
+        clickLink(preview,"不应打开");
+        QCOMPARE(opened.size(),1);
+        clickLink(preview,"本页跳转");
+        QVERIFY(preview->verticalScrollBar()->maximum()>clickTop);
+        QTRY_COMPARE(preview->verticalScrollBar()->value(),preview->verticalScrollBar()->maximum());
+        QVERIFY(back->isVisible());
+        back->click();
+        QCOMPARE(preview->verticalScrollBar()->value(),clickTop);
+        QVERIFY(!back->isVisible());
+        clickLink(preview,"打开章节");
+        QTRY_VERIFY(w.windowTitle().contains("中文 1.md"));
+        QTRY_VERIFY(preview->verticalScrollBar()->value()>0);
+        QVERIFY(preview->isVisible() && back->isVisible());
+        QTest::keyClick(preview,Qt::Key_Left,Qt::AltModifier);
+        QTRY_VERIFY(w.windowTitle().contains("start.md"));
+        QVERIFY(preview->isVisible() && !back->isVisible());
+        QCOMPARE(preview->verticalScrollBar()->value(),clickTop);
+        clickLink(preview,"找不到");
+        QTRY_VERIFY(w.findChild<QLabel *>("alert")->isVisible());
+        QVERIFY(w.windowTitle().contains("start.md") && !back->isVisible());
+    }
+
+    void archiveLinks() {
+        QTemporaryDir dir;
+        const auto path = dir.filePath("links.tgz");
+        writeArchive(path,"docs/start.md",
+                     "[章节](sub/guide.md)\n\n[越界](../../escape.md)\n\n"
+                     "[图片](../plot.png)\n\n[网页](../index.html)",
+                     {{"docs/sub/guide.md","[数据](../../data.csv#L2)"},
+                      {"data.csv","a,b\n1,2\n"},{"plot.png","sample"},{"index.html","<p>test</p>"}});
+        QDesktopServices::setUrlHandler("file",this,"recordUrl");
+        auto clean = qScopeGuard([]{ QDesktopServices::unsetUrlHandler("file"); });
+        opened.clear();
+        Window w;
+        w.show();
+        auto *preview = w.findChild<QTextEdit *>("markdownPreview");
+        auto *back = w.findChild<QToolButton *>("markdownBack");
+        w.openFile(path+"/docs/start.md");
+        QTRY_VERIFY(w.windowTitle().contains("start.md"));
+        w.findChild<QToolButton *>("markdown")->setChecked(true);
+        clickLink(preview,"越界");
+        QVERIFY(!back->isVisible() && opened.isEmpty());
+        clickLink(preview,"图片");
+        QTRY_COMPARE(opened.size(),1);
+        QFile temp(opened.first().toLocalFile());
+        QVERIFY(temp.open(QIODevice::ReadOnly));
+        QCOMPARE(temp.readAll(),QByteArray("sample"));
+        temp.close();
+        QTimer::singleShot(30,&w,[&w] {
+            if (auto *box = w.findChild<QMessageBox *>()) box->reject();
+        });
+        clickLink(preview,"网页");
+        QCOMPARE(opened.size(),1);
+        clickLink(preview,"章节");
+        QTRY_VERIFY(w.windowTitle().contains("guide.md"));
+        QVERIFY(back->isVisible() && preview->isVisible());
+        clickLink(preview,"数据");
+        QTRY_VERIFY(w.windowTitle().contains("data.csv"));
+        QVERIFY(!preview->isVisible());
+        QCOMPARE(w.findChild<LogView *>("mainLog")->current(),1);
+        back->click();
+        QTRY_VERIFY(w.windowTitle().contains("guide.md") && preview->isVisible());
+        back->click();
+        QTRY_VERIFY(w.windowTitle().contains("start.md") && !back->isVisible());
     }
 
     void markdownPages() {
