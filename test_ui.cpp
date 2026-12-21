@@ -1,7 +1,10 @@
 #include "window.h"
-#include "ziplogs.h"
+#include "archivelogs.h"
 
 #include <QtTest>
+#include <archive.h>
+#include <archive_entry.h>
+#include <memory>
 #include <zip.h>
 #include <QCheckBox>
 #include <QLineEdit>
@@ -23,6 +26,42 @@
 #include <QScopeGuard>
 
 namespace {
+void writeArchive(const QString &path, const QString &member, const QByteArray &content) {
+    std::unique_ptr<archive,decltype(&archive_write_free)> out(archive_write_new(),archive_write_free);
+    auto *a = out.get();
+    const auto ext = QFileInfo(path).suffix().toLower();
+    if (member.isEmpty()) QCOMPARE(archive_write_set_format_raw(a),ARCHIVE_OK);
+    else if (ext == "7z") QCOMPARE(archive_write_set_format_7zip(a),ARCHIVE_OK);
+    else QCOMPARE(archive_write_set_format_pax_restricted(a),ARCHIVE_OK);
+    if (ext == "gz" || ext == "tgz") QCOMPARE(archive_write_add_filter_gzip(a),ARCHIVE_OK);
+    if (ext == "bz2" || ext == "tbz" || ext == "tbz2") QCOMPARE(archive_write_add_filter_bzip2(a),ARCHIVE_OK);
+    if (ext == "xz" || ext == "txz") QCOMPARE(archive_write_add_filter_xz(a),ARCHIVE_OK);
+    if (ext == "zst" || ext == "tzst") QCOMPARE(archive_write_add_filter_zstd(a),ARCHIVE_OK);
+    if (ext == "lz4" || ext == "tlz4") QCOMPARE(archive_write_add_filter_lz4(a),ARCHIVE_OK);
+    QByteArray bytes(256*1024,Qt::Uninitialized);
+    size_t used = 0;
+    QCOMPARE(archive_write_open_memory(a,bytes.data(),bytes.size(),&used),ARCHIVE_OK);
+    auto add = [a](const QString &name,const QByteArray &data) {
+        std::unique_ptr<archive_entry,decltype(&archive_entry_free)> e(archive_entry_new(),archive_entry_free);
+        archive_entry_set_pathname_utf8(e.get(),name.toUtf8().constData());
+        archive_entry_set_filetype(e.get(),AE_IFREG);
+        archive_entry_set_perm(e.get(),0644);
+        archive_entry_set_size(e.get(),data.size());
+        QCOMPARE(archive_write_header(a,e.get()),ARCHIVE_OK);
+        QCOMPARE(archive_write_data(a,data.constData(),data.size()),data.size());
+        QCOMPARE(archive_write_finish_entry(a),ARCHIVE_OK);
+    };
+    add(member.isEmpty() ? "app.log" : member,content);
+    if (!member.isEmpty()) {
+        add("empty.log",{});
+        add("../bad.log","skip");
+    }
+    QCOMPARE(archive_write_close(a),ARCHIVE_OK);
+    QFile file(path);
+    QVERIFY(file.open(QIODevice::WriteOnly));
+    QCOMPARE(file.write(bytes.constData(),used),qint64(used));
+}
+
 void wheel(LogView *view, int delta) {
     QPoint pos(20,10);
     QWheelEvent e(pos, view->viewport()->mapToGlobal(pos), {}, {0,delta},
@@ -175,12 +214,22 @@ private slots:
         QVERIFY(!only->isChecked());
     }
 
-    void zipLogs() {
+    void archiveLogs_data() {
+        QTest::addColumn<QString>("extension");
+        for (auto ext : {"ZIP","7z","tar","tar.gz","TGZ","tar.bz2","tbz","tbz2","tar.xz","txz",
+                         "tar.zst","tzst","tar.lz4","tlz4"})
+            QTest::newRow(ext) << QString(ext);
+    }
+
+    void archiveLogs() {
+        QFETCH(QString,extension);
         QTemporaryDir dir;
         QVERIFY(dir.isValid());
-        const auto path = dir.filePath("日志 1.ZIP");
-        const QString entry = "analysis/记录 2.txt";
+        const auto path = dir.filePath("日志 1."+extension);
+        const QString entry = extension == "ZIP" ? "analysis/记录 2.txt" : "analysis/log 2.txt";
+        QVERIFY(isArchivePath(path));
         const auto write = [&](const QByteArray &content) {
+            if (extension != "ZIP") return writeArchive(path,entry,content);
             auto *zip = zip_open(path.toUtf8().constData(), ZIP_CREATE | ZIP_TRUNCATE, nullptr);
             QVERIFY(zip);
             QVERIFY(zip_dir_add(zip,"analysis/",0)>=0);
@@ -191,19 +240,23 @@ private slots:
             QVERIFY(zip_close(zip)==0);
         };
         write("one\ntwo\nthree\n");
-        auto list = readZipLog(path,{},false);
+        auto list = readArchiveLog(path,{},false);
         QVERIFY2(list.error.isEmpty(),qPrintable(list.error));
-        QCOMPARE(list.entries,QStringList({entry,"empty.log"}));
-        QVERIFY(readZipLog(path,"empty.log",false).error.isEmpty());
-        QVERIFY(!readZipLog(path,"missing.log",false).error.isEmpty());
-        QVERIFY(readZipLog(path,entry,true).bytes.isEmpty());
+        QCOMPARE(list.entries.size(),2);
+        QVERIFY(list.entries.contains(entry) && list.entries.contains("empty.log"));
+        QCOMPARE(containingArchive(path+"/"+entry),path);
+        QVERIFY(!readArchiveLog(path,"../bad.log",false).error.isEmpty());
+        QVERIFY(!readArchiveLog(path,"nested.zip",false).error.isEmpty());
+        QVERIFY(readArchiveLog(path,"empty.log",false).error.isEmpty());
+        QVERIFY(!readArchiveLog(path,"missing.log",false).error.isEmpty());
+        QVERIFY(readArchiveLog(path,entry,true).bytes.isEmpty());
         Window w;
         w.show();
         auto *view = w.findChild<LogView *>("mainLog");
         QTimer poll;
         bool picked = false;
         connect(&poll,&QTimer::timeout,&w,[&] {
-            auto *picker = w.findChild<QDialog *>("zipPicker");
+            auto *picker = w.findChild<QDialog *>("archivePicker");
             if (!picker || !picker->isVisible()) return;
             poll.stop();
             QTimer::singleShot(1500,picker,&QDialog::reject);
@@ -221,10 +274,10 @@ private slots:
         poll.start(15);
         w.openFile(path);
         QTRY_COMPARE(view->rowCount(),3);
-        QVERIFY(picked && w.windowTitle().contains("记录 2.txt"));
+        QVERIFY(picked && w.windowTitle().contains(QFileInfo(entry).fileName()));
         QCOMPARE(QSettings().value("logs").toStringList().first(),path+"/"+entry);
         write("new\ntext\n");
-        QCOMPARE(readZipLog(path,entry,false).bytes,QByteArray("new\ntext\n"));
+        QCOMPARE(readArchiveLog(path,entry,false).bytes,QByteArray("new\ntext\n"));
         // Offscreen platforms need explicit activation after the modal closes.
         w.activateWindow();
         QTRY_VERIFY(w.isActiveWindow());
@@ -234,10 +287,69 @@ private slots:
         QVERIFY(damaged.open(QIODevice::WriteOnly | QIODevice::Truncate));
         damaged.write("broken");
         damaged.close();
-        QVERIFY(!readZipLog(path,{},false).error.isEmpty());
+        QVERIFY(!readArchiveLog(path,{},false).error.isEmpty());
         w.openFile(path);
         QTRY_VERIFY(w.findChild<QLabel *>("alert")->isVisible());
         QCOMPARE(view->rowCount(),2);
+    }
+
+    void standaloneLogs_data() {
+        QTest::addColumn<QString>("ext");
+        for (auto ext : {"gz","bz2","xz","zst","lz4"}) QTest::newRow(ext) << QString(ext);
+    }
+
+    void standaloneLogs() {
+        QFETCH(QString,ext);
+        QTemporaryDir dir;
+        const auto path = dir.filePath("app.log."+ext);
+        const auto text = QByteArray("test line\n").repeated(30000);
+        writeArchive(path,{},text);
+        auto result = readArchiveLog(path,{},false);
+        QVERIFY2(result.error.isEmpty(),qPrintable(result.error));
+        QVERIFY(result.entries.isEmpty());
+        QCOMPARE(result.bytes,text);
+        Window w;
+        w.openFile(path);
+        QTRY_COMPARE(w.findChild<LogView *>("mainLog")->rowCount(),30000);
+        // Don't silently show an invalid tarball as a text stream.
+        const auto renamed = dir.filePath("broken.tar."+ext);
+        QVERIFY(QFile::rename(path,renamed));
+        QVERIFY(!readArchiveLog(renamed,{},false).error.isEmpty());
+    }
+
+    // Optional cross-check against independent encoders and RAR fixtures.
+    // samples.tsv has three fields per row: archive, member (empty for raw), expected file.
+    void archiveSamples_data() {
+        QTest::addColumn<QString>("file");
+        QTest::addColumn<QString>("member");
+        QTest::addColumn<QString>("expected");
+        QDir folder(qEnvironmentVariable("TAT_TEST_ARCHIVE_DIR"));
+        if (qEnvironmentVariableIsEmpty("TAT_TEST_ARCHIVE_DIR")) QSKIP("No local archive samples");
+        QFile samples(folder.filePath("samples.tsv"));
+        QVERIFY(samples.open(QIODevice::ReadOnly | QIODevice::Text));
+        while (!samples.atEnd()) {
+            auto fields = QString::fromUtf8(samples.readLine()).trimmed().split('\t');
+            QCOMPARE(fields.size(),3);
+            QTest::newRow(qPrintable(fields[0])) << folder.filePath(fields[0])
+                                                << fields[1] << folder.filePath(fields[2]);
+        }
+    }
+
+    void archiveSamples() {
+        QFETCH(QString,file);
+        QFETCH(QString,member);
+        QFETCH(QString,expected);
+        auto contents = readArchiveLog(file,{},false);
+        QVERIFY2(contents.error.isEmpty(),qPrintable(contents.error));
+        if (!member.isEmpty()) {
+            QVERIFY2(contents.entries.contains(member),qPrintable(contents.entries.join(", ")));
+            QVERIFY(!contents.entries.contains("../bad.log"));
+            contents = readArchiveLog(file,member,false);
+        }
+        QVERIFY2(contents.error.isEmpty(),qPrintable(contents.error));
+        QFile reference(expected);
+        QVERIFY(reference.open(QIODevice::ReadOnly));
+        QCOMPARE(contents.bytes,reference.readAll());
     }
 
     void logContextMenu() {

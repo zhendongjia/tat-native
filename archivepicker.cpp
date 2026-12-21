@@ -1,4 +1,4 @@
-#include "ziplogs.h"
+#include "archivelogs.h"
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -13,104 +13,17 @@
 #include <QSortFilterProxyModel>
 #include <QStringListModel>
 #include <QVBoxLayout>
-#include <algorithm>
 #include <cstring>
-#include <memory>
-#include <zip.h>
 
 #ifdef Q_OS_WIN
 #include <windows.h>
 #include <shlobj.h>
 #endif
 
-namespace {
-QString zipError(const char *message) {
-    return QStringLiteral("ZIP 读取失败    ") + QString::fromUtf8(message);
-}
-}
-
-ZipLog readZipLog(const QString &path, const QString &member, const std::atomic_bool &stop)
-try {
-    ZipLog result;
-    if (stop) return result;
-    int code = 0;
-    std::unique_ptr<zip_t,decltype(&zip_discard)> zip(
-        zip_open(QDir::toNativeSeparators(path).toUtf8().constData(), ZIP_RDONLY, &code), zip_discard);
-    if (!zip) {
-        zip_error_t error;
-        zip_error_init_with_code(&error,code);
-        result.error = zipError(zip_error_strerror(&error));
-        zip_error_fini(&error);
-        return result;
-    }
-    if (member.isEmpty()) {
-        auto count = zip_get_num_entries(zip.get(),0);
-        for (zip_int64_t i = 0; i < count; ++i) {
-            if (stop) return {};
-            const char *name = zip_get_name(zip.get(),i,0);
-            if (!name) continue;
-            const auto entry = QString::fromUtf8(name);
-            if (!entry.isEmpty() && !entry.endsWith('/') && !entry.startsWith('/') &&
-                !entry.contains('\\') && !entry.split('/').contains("..")) result.entries << entry;
-        }
-        if (result.entries.isEmpty()) result.error = "ZIP 中没有可打开的文件";
-        return result;
-    }
-    if (member.endsWith(".zip",Qt::CaseInsensitive)) {
-        result.error = "请先单独解压内层 ZIP 再打开";
-        return result;
-    }
-    zip_stat_t stat;
-    zip_stat_init(&stat);
-    if (zip_stat(zip.get(),member.toUtf8().constData(),0,&stat) < 0) {
-        result.error = zipError(zip_strerror(zip.get()));
-        return result;
-    }
-    if (stat.encryption_method != ZIP_EM_NONE) {
-        result.error = "此文件已加密，请先解密后打开";
-        return result;
-    }
-    // Limit a single expansion, independent of the size of the ZIP64 container.
-    constexpr zip_uint64_t limit = 2ULL * 1024 * 1024 * 1024;
-    if (!(stat.valid & ZIP_STAT_SIZE) || stat.size > limit) {
-        result.error = "文件大小未知或超过 2 GiB，请单独解压该文件后打开";
-        return result;
-    }
-    std::unique_ptr<zip_file_t,decltype(&zip_fclose)> file(
-        zip_fopen_index(zip.get(),stat.index,0),zip_fclose);
-    if (!file) {
-        result.error = zipError(zip_strerror(zip.get()));
-        return result;
-    }
-    const auto size = qsizetype(stat.size);
-    QByteArray bytes(size,Qt::Uninitialized);
-    qsizetype at = 0;
-    while (at < size) {
-        if (stop) return {};
-        auto n = zip_fread(file.get(),bytes.data()+at,std::min<qsizetype>(size-at,1024*1024));
-        if (n <= 0) {
-            result.error = n < 0 ? zipError(zip_file_strerror(file.get())) : QString("ZIP 内文件不完整");
-            return result;
-        }
-        at += n;
-    }
-    char extra;
-    if (zip_fread(file.get(),&extra,1) != 0 || zip_fclose(file.release()) != 0) {
-        result.error = "ZIP 内文件大小或校验和不符";
-        return result;
-    }
-    result.bytes = std::move(bytes);
-    return result;
-} catch (const std::bad_alloc &) {
-    ZipLog failure;
-    failure.error = "内存不足，无法读取 ZIP";
-    return failure;
-}
-
-QString chooseZipLog(QWidget *parent, const QString &archive, const QStringList &entries) {
+QString chooseArchiveLog(QWidget *parent, const QString &archive, const QStringList &entries) {
     QDialog dialog(parent);
     dialog.setFont(parent->font());
-    dialog.setObjectName("zipPicker");
+    dialog.setObjectName("archivePicker");
     dialog.setWindowTitle("打开压缩包内的文件");
     dialog.resize(760,510);
     auto *layout = new QVBoxLayout(&dialog);
@@ -175,7 +88,7 @@ QString chooseZipLog(QWidget *parent, const QString &archive, const QStringList 
     return dialog.exec() == QDialog::Accepted ? list->currentIndex().data().toString() : QString();
 }
 
-QString copiedZipLog(const QMimeData *mime) {
+QString copiedArchiveLog(const QMimeData *mime) {
 #ifdef Q_OS_WIN
     // Compressed Folders exports a parent PIDL plus relative child PIDLs,
     // without a filesystem path. Validate both lists before calling Shell.
@@ -206,7 +119,7 @@ QString copiedZipLog(const QMimeData *mime) {
     if (FAILED(hr)) return {};
     const auto path = QDir::fromNativeSeparators(QString::fromWCharArray(raw));
     CoTaskMemFree(raw);
-    if (path.contains(".zip/",Qt::CaseInsensitive) && QDir::isAbsolutePath(path)) return path;
+    if (QDir::isAbsolutePath(path) && !containingArchive(path,false).isEmpty()) return path;
 #else
     Q_UNUSED(mime);
 #endif

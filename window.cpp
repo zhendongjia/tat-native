@@ -1,6 +1,6 @@
 #include "window.h"
 #include "bindings.h"
-#include "ziplogs.h"
+#include "archivelogs.h"
 
 #include <QtWidgets>
 #include <QFileOpenEvent>
@@ -287,7 +287,8 @@ void Window::buildUi() {
     connect(choose,&QToolButton::clicked,open,&QToolButton::click);
     connect(open,&QToolButton::clicked,this,[this]{
         QString p = QFileDialog::getOpenFileName(this,"打开日志",archivePath_.isEmpty() ? path_ : archivePath_,
-            "日志、文本和 ZIP (*.log *.txt *.out *.csv *.pl* *.rrzipped *.nav *.zip *.ZIP);;所有文件 (*)");
+            QString("日志、文本和压缩包 (*.log *.txt *.out *.csv *.pl* *.rrzipped *.nav %1);;压缩包 (%1);;所有文件 (*)")
+                .arg(archiveFilePatterns()));
         if (!p.isEmpty()) openFile(p);
     });
     open->setObjectName("open");
@@ -359,7 +360,7 @@ void Window::menus() {
         return action;
     };
     item(fileMenu,"打开日志…",QKeySequence::Open,[this]{ findChild<QToolButton*>("open")->click(); });
-    auto *other = item(fileMenu,"从当前 ZIP 另选文件…",{},[this]{
+    auto *other = item(fileMenu,"从当前压缩包另选文件…",{},[this]{
         if (!archivePath_.isEmpty()) openFile(archivePath_);
     });
     connect(fileMenu,&QMenu::aboutToShow,this,[this,other]{other->setEnabled(!archivePath_.isEmpty());});
@@ -588,24 +589,15 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
         QElapsedTimer timer;
         timer.start();
         Loaded result;
-        // A directory can itself be named *.zip. Only split at a real archive.
-        qsizetype from = 0;
-        while ((from = path.indexOf(".zip/",from,Qt::CaseInsensitive)) >= 0) {
-            from += 4;
-            if (QFileInfo(path.left(from)).isFile()) {
-                result.archive = path.left(from);
-                break;
-            }
-        }
-        if (!result.archive.isEmpty()) {
-            auto member = readZipLog(result.archive,path.mid(from+1),stop);
-            result.error = member.error;
-            if (result.error.isEmpty() && !stop)
-                result.data = LogData::fromBytes(std::move(member.bytes),enc,ansi,stop,result.error);
-        } else if (path.endsWith(".zip",Qt::CaseInsensitive)) {
-            auto archive = readZipLog(path,{},stop);
+        result.archive = containingArchive(path);
+        if (!result.archive.isEmpty() || isArchivePath(path)) {
+            const bool inside = !result.archive.isEmpty();
+            auto archive = readArchiveLog(inside ? result.archive : path,
+                inside ? path.mid(result.archive.size()+1) : QString(),stop);
             result.entries = std::move(archive.entries);
             result.error = archive.error;
+            if (result.entries.isEmpty() && result.error.isEmpty() && !stop)
+                result.data = LogData::fromBytes(std::move(archive.bytes),enc,ansi,stop,result.error);
         } else {
             result.data = path.isEmpty() ? LogData::fromBytes(buffer,enc,ansi,stop,result.error)
                                          : LogData::open(path,enc,ansi,stop,result.error);
@@ -616,7 +608,7 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
         pendingText_.clear();
         if (!result.entries.isEmpty()) {
             updateStatus();
-            const auto entry = chooseZipLog(this,path,result.entries);
+            const auto entry = chooseArchiveLog(this,path,result.entries);
             if (!entry.isEmpty()) load(path + "/" + entry,{},false);
             return;
         }
@@ -968,7 +960,7 @@ void Window::dropEvent(QDropEvent *e) {
 }
 void Window::openMime(const QMimeData *mime) {
     if (!mime) return;
-    const auto entry = copiedZipLog(mime);
+    const auto entry = copiedArchiveLog(mime);
     if (!entry.isEmpty()) {
         openFile(entry);
         return;

@@ -69,6 +69,10 @@ for package in "${packages[@]}"; do
     elif [[ $name == icu ]]; then
         mkdir -- "$out/licenses/icu"
         cp -- "$MINGW_PREFIX"/share/icu/*/LICENSE "$out/licenses/icu/"
+    elif [[ $name == lz4 ]]; then
+        # UCRT64 lz4 1.10.0-1 omits the library's BSD notice.
+        mkdir -- "$out/licenses/lz4"
+        cp -- "$here/licenses/lz4.txt" "$out/licenses/lz4/LICENSE"
     else
         fail "Missing license directory for $package"
     fi
