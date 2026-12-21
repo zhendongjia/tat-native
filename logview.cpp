@@ -2,6 +2,7 @@
 
 #include <QApplication>
 #include <QClipboard>
+#include <QContextMenuEvent>
 #include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
@@ -338,8 +339,32 @@ void LogView::copy(bool numbers) const {
 }
 void LogView::mousePressEvent(QMouseEvent *e) {
     setFocus();
+    if (e->button() != Qt::LeftButton) return;
     int i = verticalScrollBar()->value() + int(e->position().y()) / lineHeight_;
-    if (i < rowCount() && (e->button() == Qt::LeftButton || !selected(i))) select(i,e->modifiers());
+    if (i < rowCount()) select(i,e->modifiers());
+}
+void LogView::contextMenuEvent(QContextMenuEvent *e) {
+    setFocus();
+    const int top = verticalScrollBar()->value();
+    const bool keyboard = e->reason() == QContextMenuEvent::Keyboard;
+    const int index = keyboard ? cursor_ : top + e->pos().y()/lineHeight_;
+    const int row = source(index);
+    if (row >= 0) {
+        if (!selected(index)) {
+            select(index);
+        } else if (cursor_ != index) {
+            // Keep the selection for bulk actions, but target the clicked row.
+            cursor_ = index;
+            emit cursorMoved(row);
+        }
+    }
+    QPoint pos = e->globalPos();
+    if (keyboard) {
+        const int offset = std::clamp(index - top, 0, std::max(0, pageSize()-1));
+        pos = viewport()->mapToGlobal(QPoint(gutter_, offset*lineHeight_ + lineHeight_/2));
+    }
+    emit menuRequested(pos,row);
+    e->accept();
 }
 void LogView::mouseDoubleClickEvent(QMouseEvent *e) {
     if (e->button() == Qt::LeftButton && e->position().x() < gutter_) emit toggleMark(1);

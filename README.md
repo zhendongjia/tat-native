@@ -41,6 +41,14 @@ TatNative application.log --no-ansi
 - 分组勾选控制整组。新增规则时可以输入新组名。包含规则取并集，再减去排除项。只有排除规则时从全部行中排除。右侧数字统计每条启用规则的命中行数，包含后来被排除的行。
 - 旧版 XML 保留原始顺序、组名、前景和背景等属性。默认用 PCRE2 处理旧正则，.NET 特有的正则构造需要单独检查。POSIX 方言、字体、变量通过 `native*` 扩展属性保存。建议 F12 另存为新文件，避免旧软件再次保存时丢失扩展。旧版 .NET 插件不能直接加载。
 
+## 打开 ZIP 日志
+
+用 **Ctrl+O** 选择 ZIP，或将 ZIP 拖进窗口。输入文件名或包内路径的一部分，按回车、双击或右键打开。只把选中的文件解压到内存。**文件 → 从当前 ZIP 另选文件** 可切换，**F5** 重读当前文件。最近日志和按文件名自动载入规则也适用于包内日志。
+
+Windows 资源管理器的压缩文件夹使用自己的右键菜单。安装右键扩展后，可对外层 ZIP 选择「用 TAT Native 打开」。若资源管理器提供包内路径，也可复制包内单个文件，在日志区按 Ctrl+V。
+
+支持 ZIP 和 ZIP64，单个文件解压后最大 2 GiB。加密文件、嵌套 ZIP 和超过上限的文件请单独解压后再打开。
+
 ## 载入多份规则
 
 - 按 **Ctrl+L** 多选 `.tat`，用「上移」「下移」调整顺序。「替换」为默认选项，整批文件一起替换当前规则。「合并」保留当前规则，按顺序追加选中的文件。相同文件只加载一次。整批读取成功才会切换。
@@ -56,6 +64,8 @@ TatNative application.log --no-ansi
 自动载入随新日志切换，未匹配时恢复之前手动选择的规则。指定规则文件与日志一起打开时优先使用指定文件。当前规则有未保存的编辑时跳过自动切换。F5 重读、切换编码和 ANSI 保留当前规则。
 
 ## 常用操作
+
+右键日志正文或行号，可以复制原行号、按这一行的内容查找，或新建包含和排除规则。多选时，复制选中行和标记会作用于全部选中行，查找和建规则使用右键点击的那一行。右侧原文对照也支持这些操作。
 
 macOS 将下表的 Ctrl 换成 Command。「只看命中」单独使用 ⌘⌥F，⌘H 保留给系统隐藏窗口。
 
@@ -74,7 +84,7 @@ macOS 将下表的 Ctrl 换成 Command。「只看命中」单独使用 ⌘⌥F�
 
 ## 构建与验证
 
-需要 64 位编译器、CMake 3.21+、Qt 6.4+、PCRE2-8、Boost.Regex、ICU、iconv。Ubuntu 24.04 可安装 `build-essential cmake ninja-build qt6-base-dev libpcre2-dev libboost-regex-dev libicu-dev`。MSYS2 UCRT64 对应包为 `mingw-w64-ucrt-x86_64-` 前缀的 gcc、cmake、ninja、qt6-base、qt6-translations、pcre2、boost、icu、libiconv。
+需要 64 位编译器、CMake 3.21+、Qt 6.4+、PCRE2-8、Boost.Regex、ICU、iconv、libzip。Ubuntu 24.04 可安装 `build-essential cmake ninja-build qt6-base-dev libpcre2-dev libboost-regex-dev libicu-dev libzip-dev`。MSYS2 UCRT64 对应包为 `mingw-w64-ucrt-x86_64-` 前缀的 gcc、cmake、ninja、qt6-base、qt6-translations、pcre2、boost、icu、libiconv、libzip。
 
 ```sh
 cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release
@@ -88,10 +98,10 @@ bash package-windows.sh build dist/TatNative
 Apple 芯片 Mac 构建使用 Homebrew 的 Qt 及依赖。部署目标需兼容实际安装的所有动态库。以下命令适用于 macOS 26 版的依赖。
 
 ```sh
-brew install cmake ninja qtbase boost pcre2 icu4c
+brew install cmake ninja qtbase boost pcre2 icu4c libzip
 cmake -S . -B build -GNinja -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0 -DICU_ROOT="$(brew --prefix icu4c)" \
-  -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase);$(brew --prefix icu4c);$(brew --prefix pcre2);$(brew --prefix boost)"
+  -DCMAKE_PREFIX_PATH="$(brew --prefix qtbase);$(brew --prefix icu4c);$(brew --prefix pcre2);$(brew --prefix boost);$(brew --prefix libzip)"
 cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 bash package-macos.sh build mac-dist

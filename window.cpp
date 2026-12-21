@@ -1,5 +1,6 @@
 #include "window.h"
 #include "bindings.h"
+#include "ziplogs.h"
 
 #include <QtWidgets>
 #include <QFileOpenEvent>
@@ -285,7 +286,8 @@ void Window::buildUi() {
     statusBar()->addPermanentWidget(encoding_);
     connect(choose,&QToolButton::clicked,open,&QToolButton::click);
     connect(open,&QToolButton::clicked,this,[this]{
-        QString p = QFileDialog::getOpenFileName(this,"打开日志",path_,"日志和文本 (*.log *.txt *.out *.csv *.pl* *.rrzipped *.nav);;所有文件 (*)");
+        QString p = QFileDialog::getOpenFileName(this,"打开日志",archivePath_.isEmpty() ? path_ : archivePath_,
+            "日志、文本和 ZIP (*.log *.txt *.out *.csv *.pl* *.rrzipped *.nav *.zip *.ZIP);;所有文件 (*)");
         if (!p.isEmpty()) openFile(p);
     });
     open->setObjectName("open");
@@ -340,22 +342,6 @@ void Window::buildUi() {
         connect(v,&LogView::zoom,this,&Window::zoom);
         connect(v,&LogView::toggleRule,panel_,&FilterPanel::toggleRule);
         connect(v,&LogView::cycleRule,this,&Window::cycleRule);
-        v->setContextMenuPolicy(Qt::CustomContextMenu);
-        connect(v,&QWidget::customContextMenuRequested,this,[this,v](QPoint pos){
-            QMenu menu;
-            menu.addAction("复制选中行",v,[v]{v->copy();});
-            menu.addAction("复制并附原行号",v,[v]{v->copy(true);});
-            menu.addAction("选中行添加为规则…",this,[this,v]{
-                if (v->current() < 0) return;
-                Rule r;
-                r.text = QString::fromUtf8(data_->line(v->current()));
-                panel_->addRule(r);
-            });
-            menu.addSeparator();
-            menu.addAction("切换标记 1",this,[this]{ changeMark(1); });
-            menu.addAction("跳到行…",this,&Window::jump);
-            menu.exec(v->viewport()->mapToGlobal(pos));
-        });
     }
 }
 
@@ -373,6 +359,10 @@ void Window::menus() {
         return action;
     };
     item(fileMenu,"打开日志…",QKeySequence::Open,[this]{ findChild<QToolButton*>("open")->click(); });
+    auto *other = item(fileMenu,"从当前 ZIP 另选文件…",{},[this]{
+        if (!archivePath_.isEmpty()) openFile(archivePath_);
+    });
+    connect(fileMenu,&QMenu::aboutToShow,this,[this,other]{other->setEnabled(!archivePath_.isEmpty());});
     item(fileMenu,"重新加载",Qt::Key_F5,&Window::reload);
     item(fileMenu,"导出当前视图…",QKeySequence("Ctrl+E"),&Window::exportLines);
     item(fileMenu,"载入规则…",QKeySequence("Ctrl+L"),[this]{ findChild<QToolButton*>("load")->click(); });
@@ -390,28 +380,29 @@ void Window::menus() {
         });
     }
     item(fileMenu,"关闭",QKeySequence::Close,&QWidget::close);
-    item(edit,"复制选中行",QKeySequence::Copy,[this]{ active_->copy(); });
+    auto *copy = item(edit,"复制选中行",QKeySequence::Copy,[this]{ active_->copy(); });
     item(edit,"粘贴为日志",QKeySequence::Paste,[this]{
         if (auto *e = qobject_cast<QLineEdit *>(focusWidget())) e->paste();
-        else openText(QApplication::clipboard()->text());
+        else openMime(QApplication::clipboard()->mimeData());
     });
-    item(edit,"全选日志",QKeySequence::SelectAll,[this]{ active_->selectAll(); });
-    item(edit,"查找",QKeySequence::Find,[this]{find_->setFocus(); find_->selectAll();});
+    auto *all = item(edit,"全选日志",QKeySequence::SelectAll,[this]{ active_->selectAll(); });
+    auto *find = item(edit,"查找",QKeySequence::Find,[this]{find_->setFocus(); find_->selectAll();});
     item(edit,"查找下一个",Qt::Key_F3,[this]{search(false);});
     item(edit,"查找上一个",QKeySequence("Shift+F3"),[this]{search(true);});
-    item(edit,"跳到原始行…",QKeySequence("Ctrl+G"),&Window::jump);
+    auto *go = item(edit,"跳到原始行…",QKeySequence("Ctrl+G"),&Window::jump);
     auto toggle = [&](QString title, QKeySequence key, QAbstractButton *b) {
         auto *a = item(view,title,key,[b]{b->toggle();});
         a->setCheckable(true);
         connect(b,&QAbstractButton::toggled,a,&QAction::setChecked);
         a->setChecked(b->isChecked());
+        return a;
     };
 #ifdef Q_OS_MACOS
-    toggle("只看命中",QKeySequence("Ctrl+Alt+F"),only_);
+    auto *hits = toggle("只看命中",QKeySequence("Ctrl+Alt+F"),only_);
 #else
-    toggle("只看命中",QKeySequence("Ctrl+H"),only_);
+    auto *hits = toggle("只看命中",QKeySequence("Ctrl+H"),only_);
 #endif
-    toggle("原文对照",Qt::Key_F6,split_);
+    auto *compare = toggle("原文对照",Qt::Key_F6,split_);
     view->addSeparator();
     item(view,"默认日志字体…",{},&Window::chooseFont);
     item(view,"放大",QKeySequence::ZoomIn,[this]{zoom(1);});
@@ -443,8 +434,48 @@ void Window::menus() {
         showRules({});
         runFilters();
     });
+    QList<QAction *> markActions;
     for (int i = 1; i <= 8; ++i)
-        item(marks,QString("切换标记 %1").arg(i),QKeySequence(QString("Ctrl+%1").arg(i)),[this,i]{changeMark(i);});
+        markActions << item(marks,QString("切换标记 %1").arg(i),QKeySequence(QString("Ctrl+%1").arg(i)),[this,i]{changeMark(i);});
+    for (auto *v : {main_,context_}) {
+        connect(v,&LogView::menuRequested,this,[=,this](QPoint pos, int row) {
+            active_ = v;
+            QMenu menu(this);
+            // A background load or a filter finishing can replace the selection.
+            connect(v,&LogView::cursorMoved,&menu,&QMenu::close);
+            if (row >= 0) {
+                menu.addAction(copy);
+                menu.addAction("复制并附原行号",v,[v]{v->copy(true);});
+                menu.addAction("复制原行号",this,[row]{
+                    QApplication::clipboard()->setText(QString::number(row+1));
+                });
+                menu.addAction(all);
+                menu.addSeparator();
+                auto line = [doc=data_,row]{return QString::fromUtf8(doc->line(row));};
+                menu.addAction("查找此行内容",this,[this,line,find]{
+                    syntax_->setCurrentIndex(0);
+                    find_->setText(line());
+                    find->trigger();
+                });
+                auto addRule = [this,line](bool exclude) {
+                    Rule rule;
+                    rule.text = line();
+                    rule.excluding = exclude;
+                    panel_->addRule(rule);
+                };
+                menu.addAction("添加包含规则…",this,[addRule]{addRule(false);});
+                menu.addAction("添加排除规则…",this,[addRule]{addRule(true);});
+                menu.addMenu("标记选中行")->addActions(markActions);
+            } else {
+                if (v->rowCount()) menu.addAction(all);
+                menu.addAction(find);
+            }
+            menu.addAction(go);
+            menu.addSeparator();
+            menu.addActions({hits,compare});
+            menu.exec(pos);
+        });
+    }
     item(marks,"清除全部标记",{},[this]{
         markers_.clear();
         for (auto *v : {main_,context_}) v->setMarks(markers_);
@@ -483,6 +514,7 @@ void Window::menus() {
 
 void Window::updateTitle() {
     QString name = path_.isEmpty() ? (data_ ? "剪贴板" : "未打开日志") : QFileInfo(path_).fileName();
+    if (!archivePath_.isEmpty()) name += "  ·  " + QFileInfo(archivePath_).fileName();
     QStringList names;
     for (const auto &path : tatPaths_) names << QFileInfo(path).fileName();
     QString filters = names.join(" + ");
@@ -527,7 +559,7 @@ void Window::setEncoding(const QString &name) {
 void Window::setAnsi(bool enabled) { ansi_->setChecked(enabled); }
 void Window::openFile(const QString &path, bool automatic) {
     autoOnLoad_ = automatic;
-    load(path,{},false);
+    load(QDir::fromNativeSeparators(path),{},false);
 }
 void Window::openText(const QString &text) {
     if (text.isEmpty()) return;
@@ -540,7 +572,12 @@ void Window::reload() {
 }
 
 void Window::load(QString path, QByteArray buffer, bool preserve) {
-    struct Loaded { std::shared_ptr<LogData> data; QString error; qint64 ms; };
+    struct Loaded {
+        std::shared_ptr<LogData> data;
+        QString error, archive;
+        QStringList entries;
+        qint64 ms;
+    };
     auto enc = path.isEmpty() ? QString("UTF-8") : encoding_->currentData().toString();
     bool ansi = ansi_->isChecked();
     pendingPath_ = path;
@@ -551,12 +588,38 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
         QElapsedTimer timer;
         timer.start();
         Loaded result;
-        result.data = path.isEmpty() ? LogData::fromBytes(buffer,enc,ansi,stop,result.error)
-                                     : LogData::open(path,enc,ansi,stop,result.error);
+        // A directory can itself be named *.zip. Only split at a real archive.
+        qsizetype from = 0;
+        while ((from = path.indexOf(".zip/",from,Qt::CaseInsensitive)) >= 0) {
+            from += 4;
+            if (QFileInfo(path.left(from)).isFile()) {
+                result.archive = path.left(from);
+                break;
+            }
+        }
+        if (!result.archive.isEmpty()) {
+            auto member = readZipLog(result.archive,path.mid(from+1),stop);
+            result.error = member.error;
+            if (result.error.isEmpty() && !stop)
+                result.data = LogData::fromBytes(std::move(member.bytes),enc,ansi,stop,result.error);
+        } else if (path.endsWith(".zip",Qt::CaseInsensitive)) {
+            auto archive = readZipLog(path,{},stop);
+            result.entries = std::move(archive.entries);
+            result.error = archive.error;
+        } else {
+            result.data = path.isEmpty() ? LogData::fromBytes(buffer,enc,ansi,stop,result.error)
+                                         : LogData::open(path,enc,ansi,stop,result.error);
+        }
         result.ms = timer.elapsed();
         return result;
     },[=,this](Loaded result) {
         pendingText_.clear();
+        if (!result.entries.isEmpty()) {
+            updateStatus();
+            const auto entry = chooseZipLog(this,path,result.entries);
+            if (!entry.isEmpty()) load(path + "/" + entry,{},false);
+            return;
+        }
         if (!result.data) {
             notice_->setText("打开失败    " + result.error);
             notice_->show();
@@ -573,6 +636,7 @@ void Window::load(QString path, QByteArray buffer, bool preserve) {
         previousAnsi_ = ansi;
         clipboard_ = buffer;
         path_ = path;
+        archivePath_ = result.archive;
         if (!path.isEmpty()) remember("logs",path);
         encoding_->setEnabled(!path.isEmpty());
         if (!preserve) markers_.clear();
@@ -865,6 +929,7 @@ void Window::exportLines() {
     auto path = QFileDialog::getSaveFileName(this,"导出当前视图 (UTF-8)",{},"文本 (*.txt);;日志 (*.log)");
     if (path.isEmpty()) return;
     if ((!path_.isEmpty() && QFileInfo(path) == QFileInfo(path_)) ||
+        (!archivePath_.isEmpty() && QFileInfo(path) == QFileInfo(archivePath_)) ||
         currentRules().contains(path)) {
         QMessageBox::warning(this,"导出","请选择与源文件不同的文件名。");
         return;
@@ -889,17 +954,30 @@ void Window::exportLines() {
     updateStatus();
 }
 void Window::dragEnterEvent(QDragEnterEvent *e) {
-    if (e->mimeData()->hasUrls() || e->mimeData()->hasText()) e->acceptProposedAction();
+    if (e->possibleActions().testFlag(Qt::CopyAction) &&
+        (e->mimeData()->hasUrls() || e->mimeData()->hasText() ||
+         e->mimeData()->hasFormat("application/x-qt-windows-mime;value=\"Shell IDList Array\""))) {
+        e->setDropAction(Qt::CopyAction);
+        e->accept();
+    }
 }
 void Window::dropEvent(QDropEvent *e) {
-    if (e->mimeData()->hasUrls()) {
-        QStringList paths;
-        for (auto &url : e->mimeData()->urls()) {
-            if (url.isLocalFile()) paths << url.toLocalFile();
-        }
-        openDocuments(paths);
-    } else openText(e->mimeData()->text());
-    e->acceptProposedAction();
+    openMime(e->mimeData());
+    e->setDropAction(Qt::CopyAction);
+    e->accept();
+}
+void Window::openMime(const QMimeData *mime) {
+    if (!mime) return;
+    const auto entry = copiedZipLog(mime);
+    if (!entry.isEmpty()) {
+        openFile(entry);
+        return;
+    }
+    QStringList paths;
+    for (const auto &url : mime->urls())
+        if (url.isLocalFile()) paths << url.toLocalFile();
+    if (!paths.isEmpty()) openDocuments(paths);
+    else openText(mime->text());
 }
 void Window::openDocuments(const QStringList &paths) {
     QStringList rules;

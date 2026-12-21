@@ -36,6 +36,7 @@ public:
 signals:
     void cursorMoved(int original);
     void activated();
+    void menuRequested(QPoint globalPos, int original);
     void toggleMark(int number);
     void cycleMark(int number, bool backwards);
     void cycleRule(int index, bool backwards);
@@ -47,6 +48,7 @@ protected:
     void scrollContentsBy(int, int) override;
     void focusInEvent(QFocusEvent *) override;
     void keyPressEvent(QKeyEvent *) override;
+    void contextMenuEvent(QContextMenuEvent *) override;
     void mousePressEvent(QMouseEvent *) override;
     void mouseMoveEvent(QMouseEvent *) override;
     void mouseDoubleClickEvent(QMouseEvent *) override;

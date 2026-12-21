@@ -1,6 +1,8 @@
 #include "window.h"
+#include "ziplogs.h"
 
 #include <QtTest>
+#include <zip.h>
 #include <QCheckBox>
 #include <QLineEdit>
 #include <QComboBox>
@@ -14,6 +16,8 @@
 #include <QWheelEvent>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QContextMenuEvent>
+#include <QMenu>
 #include <QPushButton>
 #include <QListWidget>
 #include <QScopeGuard>
@@ -169,6 +173,160 @@ private slots:
         QTest::keyClick(search,Qt::Key_Return);
         QCOMPARE(v->current(),3);
         QVERIFY(!only->isChecked());
+    }
+
+    void zipLogs() {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto path = dir.filePath("日志 1.ZIP");
+        const QString entry = "analysis/记录 2.txt";
+        const auto write = [&](const QByteArray &content) {
+            auto *zip = zip_open(path.toUtf8().constData(), ZIP_CREATE | ZIP_TRUNCATE, nullptr);
+            QVERIFY(zip);
+            QVERIFY(zip_dir_add(zip,"analysis/",0)>=0);
+            auto *source = zip_source_buffer(zip,content.constData(),content.size(),0);
+            QVERIFY(source);
+            QVERIFY(zip_file_add(zip,entry.toUtf8().constData(),source,ZIP_FL_ENC_UTF_8)>=0);
+            QVERIFY(zip_file_add(zip,"empty.log",zip_source_buffer(zip,"",0,0),0)>=0);
+            QVERIFY(zip_close(zip)==0);
+        };
+        write("one\ntwo\nthree\n");
+        auto list = readZipLog(path,{},false);
+        QVERIFY2(list.error.isEmpty(),qPrintable(list.error));
+        QCOMPARE(list.entries,QStringList({entry,"empty.log"}));
+        QVERIFY(readZipLog(path,"empty.log",false).error.isEmpty());
+        QVERIFY(!readZipLog(path,"missing.log",false).error.isEmpty());
+        QVERIFY(readZipLog(path,entry,true).bytes.isEmpty());
+        Window w;
+        w.show();
+        auto *view = w.findChild<LogView *>("mainLog");
+        QTimer poll;
+        bool picked = false;
+        connect(&poll,&QTimer::timeout,&w,[&] {
+            auto *picker = w.findChild<QDialog *>("zipPicker");
+            if (!picker || !picker->isVisible()) return;
+            poll.stop();
+            QTimer::singleShot(1500,picker,&QDialog::reject);
+            auto *search = picker->findChild<QLineEdit *>();
+            auto *files = picker->findChild<QListView *>();
+            QVERIFY(search && files);
+            search->setText("absent");
+            QCOMPARE(files->model()->rowCount(),0);
+            search->setText("2.TXT");
+            QCOMPARE(files->model()->rowCount(),1);
+            QCOMPARE(files->currentIndex().data().toString(),entry);
+            picked = true;
+            QTest::keyClick(search,Qt::Key_Return);
+        });
+        poll.start(15);
+        w.openFile(path);
+        QTRY_COMPARE(view->rowCount(),3);
+        QVERIFY(picked && w.windowTitle().contains("记录 2.txt"));
+        QCOMPARE(QSettings().value("logs").toStringList().first(),path+"/"+entry);
+        write("new\ntext\n");
+        QCOMPARE(readZipLog(path,entry,false).bytes,QByteArray("new\ntext\n"));
+        // Offscreen platforms need explicit activation after the modal closes.
+        w.activateWindow();
+        QTRY_VERIFY(w.isActiveWindow());
+        QTest::keyClick(view,Qt::Key_F5);
+        QTRY_COMPARE(view->rowCount(),2);
+        QFile damaged(path);
+        QVERIFY(damaged.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        damaged.write("broken");
+        damaged.close();
+        QVERIFY(!readZipLog(path,{},false).error.isEmpty());
+        w.openFile(path);
+        QTRY_VERIFY(w.findChild<QLabel *>("alert")->isVisible());
+        QCOMPARE(view->rowCount(),2);
+    }
+
+    void logContextMenu() {
+        Window w;
+        w.show();
+        auto *v = w.findChild<LogView *>("mainLog");
+        auto *right = w.findChild<LogView *>("contextLog");
+        auto *find = w.findChild<QLineEdit *>("find");
+        auto *syntax = w.findChild<QComboBox *>("syntax");
+        w.openRules(QFINDTESTDATA("examples/thread.tat"));
+        w.openFile(QFINDTESTDATA("examples/thread.txt"));
+        QTRY_COMPARE(v->rowCount(),2);
+        auto *row = v->viewport()->findChild<QLabel *>("logRow");
+        QVERIFY(row);
+        int h = row->height();
+        auto invoke = [&](LogView *view, QPoint pos, QString title, bool keyboard = false,
+                          std::function<void()> onDialog = {}) {
+            bool triggered = false;
+            QObject scope;
+            QTimer::singleShot(0,&scope,[&] {
+                auto *menu = qobject_cast<QMenu *>(QApplication::activePopupWidget());
+                QVERIFY(menu);
+                auto actions = menu->actions();
+                for (auto *sub : menu->findChildren<QMenu *>())
+                    actions += sub->actions();
+                for (auto *action : actions) {
+                    if (action->text() == title && action->isEnabled()) {
+                        triggered = true;
+                        menu->close();
+                        if (onDialog) QTimer::singleShot(0, &scope, onDialog);
+                        action->trigger();
+                        return;
+                    }
+                }
+                menu->close();
+            });
+            QContextMenuEvent event(keyboard ? QContextMenuEvent::Keyboard : QContextMenuEvent::Mouse,
+                                    pos,view->viewport()->mapToGlobal(pos));
+            QApplication::sendEvent(view->viewport(), &event);
+            return triggered;
+        };
+        v->selectAll();
+        QVERIFY(invoke(v,{12,h+h/2},"复制原行号"));
+        QCOMPARE(QApplication::clipboard()->text(), "8");
+        QCOMPARE(v->selectionSize(),2);
+        QVERIFY(invoke(v,{100,h/2},"复制并附原行号"));
+        auto lines = QApplication::clipboard()->text().split('\n');
+        QCOMPARE(lines.size(),2);
+        QVERIFY(lines.first().startsWith("5\t") && lines.last().startsWith("8\t"));
+        QVERIFY(!invoke(v,{100,3*h},"复制原行号"));
+        QVERIFY(!invoke(v,{100,3*h},"添加包含规则…"));
+        for (bool exclude : {false,true}) {
+            bool opened = false;
+            auto inspect = [&] {
+                auto *editor = qobject_cast<QDialog *>(QApplication::activeModalWidget());
+                QVERIFY(editor);
+                QTimer::singleShot(1000,editor,&QDialog::reject);
+                auto *pattern = editor->findChild<QLineEdit *>("rulePattern");
+                QVERIFY(pattern);
+                QCOMPARE(pattern->text(),lines.at(exclude).section('\t',1));
+                for (auto *check : editor->findChildren<QCheckBox *>()) {
+                    if (check->text() == "排除") {
+                        QCOMPARE(check->isChecked(),exclude);
+                        opened = true;
+                    }
+                }
+                editor->reject();
+            };
+            QVERIFY(invoke(v,{100,exclude ? h+h/2 : h/2},
+                           exclude ? "添加排除规则…" : "添加包含规则…",false,inspect));
+            QVERIFY(opened);
+        }
+        QVERIFY(invoke(v,{24,h/2},"切换标记 4"));
+        QCOMPARE(v->selectionSize(),2);
+        QTest::keyClick(v,Qt::Key_4);
+        QCOMPARE(v->current(),7);
+        QTest::keyClick(v,Qt::Key_4);
+        QCOMPARE(v->current(),4);
+        syntax->setCurrentIndex(1);
+        QVERIFY(invoke(v,{100,h+h/2},"查找此行内容"));
+        QCOMPARE(syntax->currentIndex(),0);
+        QCOMPARE(find->text(),lines.last().section('\t',1));
+        find->clear();
+        QVERIFY(invoke(v,{20,h/2},"原文对照"));
+        QVERIFY(right->isVisible());
+        QVERIFY(invoke(right,{100,h+h/2},"复制原行号"));
+        QCOMPARE(QApplication::clipboard()->text(),"2");
+        QVERIFY(invoke(right,{},"复制原行号",true));
+        QCOMPARE(QApplication::clipboard()->text(),"2");
     }
 
     void zoomColorOnlyRule() {

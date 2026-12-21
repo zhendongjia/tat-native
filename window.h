@@ -11,6 +11,7 @@ class QCheckBox;
 class QLabel;
 class QSplitter;
 class QLineEdit;
+class QMimeData;
 class QToolButton;
 class QStackedWidget;
 
@@ -39,6 +40,7 @@ private:
     void updateTitle();
     void remember(const QString &key, const QString &path);
     void load(QString path, QByteArray buffer, bool preserve);
+    void openMime(const QMimeData *mime);
     void reload();
     bool promptRules(const QStringList &paths);
     RuleBundle currentRules() const;
@@ -80,7 +82,7 @@ private:
     std::shared_ptr<LogData> data_;
     std::shared_ptr<SearchResult> filtered_, found_;
     QList<Rule> applied_;
-    QString path_, previousEncoding_;
+    QString path_, archivePath_, previousEncoding_;
     QStringList tatPaths_;
     std::optional<RuleBundle> beforeAuto_;
     bool combined_ = false, autoOnLoad_ = false;
